@@ -1,0 +1,11 @@
+# Known Limitations
+
+1. **Background Reminders**: Web browsers cannot wake closed PWAs at arbitrary future times like Android `AlarmManager`. Reminders fire while an Echoes Web app is active (in-app banner + optional browser notification) and remain 100% synced for Android devices to fire natively.
+2. **Inbound Calendar Invites & RSVPs**: Upstream `astraea` (`v1.3.0`) implements outbound ADR-007 invites only; inbound invite receiving and RSVP updates await upstream protocol completion.
+3. **Complex Calendar Recurrence (`RRULE`)**: Upstream `astraea` supports `daily`, `weekly`, `monthly`, and `yearly` with optional `recurrenceEnd` (`INTERVAL=1`). Complex ICS rules (`BYDAY`, `INTERVAL>1`, `EXDATE`) simplify on import, matching Android.
+4. **Tasks Structure**: Upstream `kairos` (`v1.2.1`) models flat tasks with `tags`, `priority`, `color`, `dueDate`, `reminders`, and `mirrorToCalendar` (no subtasks, custom lists, or recurring tasks). Web smart lists (`Today`, `Upcoming`, `Overdue`, `Completed`) are derived client-side without modifying the wire format.
+5. **Notes Structure & Deletion**: Upstream `echoes` (`v1.2.1`) has no folders or tags and does not subscribe to inbound `kind: 5` deletions for own notes. Echoes Web maintains local deletion tracking to prevent stale resurrection within the browser, while preserving wire compatibility with Android.
+6. **CORS on External Services**: Browser `fetch()` requires CORS headers from NIP-05 hosts, OSM Nominatim, and Blossom/NIP-96 media servers. Built-in defaults support CORS; misconfigured custom hosts return an actionable error.
+7. **Voice Note Codec**: Browser `MediaRecorder` prefers `audio/mp4` when supported and falls back to `audio/webm;codecs=opus` on browsers without MediaRecorder MP4 encoding.
+8. **Offline NIP-46 Signing**: Remote NIP-46 signers cannot sign or decrypt while disconnected from their bunker relay. Local drafts are saved and queued persistently until connectivity returns.
+9. **Flutter Web Toolchain**: Flutter/Dart is not installed on this build host and upstream repos have zero web support; Echoes Web is built with zero-dependency TypeScript/ESM web packages (see `docs/architecture-decisions/ADR-001-technology-selection.md`).

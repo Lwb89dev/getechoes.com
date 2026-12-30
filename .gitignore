@@ -1,0 +1,26 @@
+# Upstream read-only clones (tracked via upstream.lock.json)
+upstream/
+
+# Build artifacts & caches
+dist/
+build/
+.cache/
+*.tsbuildinfo
+
+# Test artifacts & temporary outputs
+test-results/
+playwright-report/
+.tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local environment overrides (never commit real secrets)
+.env
+.env.local
+.env.*.local

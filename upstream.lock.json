@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "auditedAt": "2026-12-30T18:50:00Z",
+  "upstreams": {
+    "astraea": {
+      "appName": "Echoes Calendar",
+      "repoUrl": "https://github.com/Lwb89dev/astraea",
+      "branch": "main",
+      "commit": "0b1893240203f6a73f4ae6ce6636b76756f3f28f",
+      "latestTag": "v1.3.0",
+      "appVersion": "1.3.0+12",
+      "license": "GPL-3.0",
+      "sdk": "Flutter >=3.44 / Dart ^3.12.2",
+      "protocol": {
+        "nativeEventKind": 30078,
+        "dTagPrefix": "epochs:",
+        "inviteDTagPrefix": "astraea-invite:v1:",
+        "formstrCalendarListKind": 32123,
+        "formstrEventKind": 32678,
+        "nip52Kinds": [31922, 31923],
+        "deletionKind": 5,
+        "encryption": "nip44-v2",
+        "exportEncryption": "pbkdf2-hmac-sha256-210000+aes-256-gcm"
+      },
+      "compatibilityStatus": "verified"
+    },
+    "kairos": {
+      "appName": "Echoes Tasks",
+      "repoUrl": "https://github.com/Lwb89dev/kairos",
+      "branch": "main",
+      "commit": "bccf588a128c6a144ecb214df521e40e4e7b42f9",
+      "latestTag": "v1.2.1",
+      "appVersion": "1.2.1+8",
+      "license": "GPL-3.0",
+      "sdk": "Flutter >=3.44 / Dart ^3.12.2",
+      "protocol": {
+        "nativeEventKind": 30789,
+        "dTagPrefix": "checkmarks:",
+        "calendarMirrorKind": 30078,
+        "calendarMirrorDTagPrefix": "epochs:",
+        "deletionKind": 5,
+        "encryption": "nip44-v2"
+      },
+      "compatibilityStatus": "verified"
+    },
+    "echoes": {
+      "appName": "Echoes Notes",
+      "repoUrl": "https://github.com/Lwb89dev/echoes",
+      "branch": "main",
+      "commit": "4c2df5d8f5d404a9c0fd9bb2cda31d2e80db4e6a",
+      "latestTag": "v1.2.1",
+      "appVersion": "1.2.1+2020",
+      "license": "GPL-3.0",
+      "sdk": "Flutter >=3.44 / Dart ^3.12.2",
+      "protocol": {
+        "nativeEventKind": 30078,
+        "dTagFormat": "<uuid-v4>",
+        "shareDTagFormat": "sha256(echoes-share:v1:<recipientPubHex>:<noteId>)",
+        "shareEditDTagFormat": "sha256(echoes-share-edit:v1:<ownerPubHex>:<noteId>)",
+        "deletionKind": 5,
+        "encryption": "nip44-v2",
+        "attachmentEncryption": "aes-256-gcm",
+        "attachmentUploadKinds": [24242, 27235],
+        "exportEncryption": "pbkdf2-hmac-sha256-210000+aes-256-gcm"
+      },
+      "compatibilityStatus": "verified"
+    }
+  }
+}
