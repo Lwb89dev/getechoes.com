@@ -1,0 +1,44 @@
+name: Upstream Compatibility Monitor
+
+on:
+  schedule:
+    - cron: "0 7 * * 1" # Weekly on Monday 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-upstreams:
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # actions/setup-node@v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af
+        with:
+          node-version: "22"
+
+      - name: Clone read-only upstream repositories
+        run: |
+          mkdir -p upstream
+          git clone --depth 50 https://github.com/Lwb89dev/astraea upstream/astraea
+          git clone --depth 50 https://github.com/Lwb89dev/kairos upstream/kairos
+          git clone --depth 50 https://github.com/Lwb89dev/echoes upstream/echoes
+
+      - name: Audit upstream commits and protocol diffs
+        id: audit
+        continue-on-error: true
+        run: |
+          node scripts/audit-upstream | tee upstream-audit-report.json
+
+      - name: Run protocol interoperability test suite
+        run: node scripts/test-all
+
+      # actions/upload-artifact@v4.4.3
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: upstream-compatibility-report
+          path: upstream-audit-report.json
+          retention-days: 30

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # actions/setup-node@v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af
+        with:
+          node-version: "22"
+
+      - name: Run static security & upstream lock checks
+        run: node scripts/check-upstream
+
+      - name: Run unit, integration, interop, and security tests
+        run: node scripts/test-all
+
+      - name: Build independent production apps + checksums + SBOM
+        env:
+          ECHOES_ENV: staging
+          ECHOES_ROOT_DOMAIN: echoes.lwb.one
+        run: node scripts/build-all
+
+      - name: Verify release SHA-256 checksums
+        run: cd dist && sha256sum -c SHA256SUMS.txt
+
+      - name: Verify dry-run deployment script
+        run: bash deployment/scripts/deploy-release.sh all
+
+      # actions/upload-artifact@v4.4.3
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: echoes-web-dist
+          path: dist/
+          retention-days: 14

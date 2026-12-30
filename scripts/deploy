@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Wrapper entrypoint: defaults to safe dry-run deployment.
+exec "$(dirname "$0")/../deployment/scripts/deploy-release.sh" "$@"

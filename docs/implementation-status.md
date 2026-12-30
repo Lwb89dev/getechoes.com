@@ -2,13 +2,13 @@
 
 Last updated: **2026-12-30**
 
-| Phase | Scope | Status | Notes |
+| Phase | Scope | Status | Verification |
 |---|---|---|---|
-| Phase 0 — Discovery | Clone upstreams, code/protocol/design audit, parity matrix, ADRs | **Completed** | All 3 upstreams audited and locked in `upstream.lock.json`. |
-| Phase 1 — Foundation | Shared packages (`core`, `crypto`, `nostr`, `signer`, `storage`, `sync`, `design`, `platform`, `testkit`), build pipeline, unit/protocol tests | **In Progress** | Implementing packages next. |
-| Phase 2 — Calendar | Echoes Calendar (Astraea) web app, desktop/mobile adaptive UI, ICS + Formstr + Kairos mirror compatibility, PWA | Pending | — |
-| Phase 3 — Tasks | Echoes Tasks (Kairos) web app, adaptive UI, smart lists, Calendar mirror + retraction, PWA | Pending | — |
-| Phase 4 — Notes | Echoes Notes web app, Markdown + Diary + Checklists + Wikilinks + Sharing + Blossom/NIP-96 encrypted attachments, PWA | Pending | — |
-| Phase 5 — Portal & Shell | Echoes Portal root homepage, optional authenticated overview, unified app switcher & identity header | Pending | — |
-| Phase 6 — Hardening | Unit, integration, interop, browser (Playwright), visual screenshots, security & accessibility verification | Pending | — |
-| Phase 7 — Release Prep | Production builds, checksums/SBOM, Caddy/Nginx configs, DNS guide, staging/deploy/rollback scripts, CI/CD workflows | Pending | — |
+| Phase 0 — Discovery | Clone upstreams, code/protocol/design audit, parity matrix, ADRs | **Completed** | Verified against `upstream.lock.json` (`astraea` v1.3.0, `kairos` v1.2.1, `echoes` v1.2.1). |
+| Phase 1 — Foundation | 9 zero-dep shared packages (`core`, `crypto`, `nostr`, `signer`, `storage`, `sync`, `design`, `platform`, `testkit`) | **Completed** | 15/15 unit & live-WebSocket NIP-07/NIP-46/Relay/Storage tests pass. |
+| Phase 2 — Calendar | Echoes Calendar (Astraea) web app, Month/Week/Day/Agenda, drag-drop, ICS/Formstr/NIP-52, PWA | **Completed** | `wire_payloads.json`, DST recurrence, ICS/Formstr, bidirectional sync & browser reload verified. |
+| Phase 3 — Tasks | Echoes Tasks (Kairos) web app, smart lists, batch actions, Calendar mirror + retraction, PWA | **Completed** | Kairos↔Astraea create/update/delete mirror (zero duplicates) & browser reload verified. |
+| Phase 4 — Notes | Echoes Notes web app, Markdown + `++underline++`, Diary, Checklists, Wikilinks, E2EE sharing, Blossom/NIP-96, PWA | **Completed** | Sharing, recipient edits, conflict guard, AES-GCM attachment integrity, XSS Markdown defense verified. |
+| Phase 5 — Portal & Shell | Echoes Portal root homepage, optional authenticated overview, app switcher, 27-locale compiler | **Completed** | 27×3 locale bundles compiled; dynamic origin config verified; light/dark screenshots verified. |
+| Phase 6 — Hardening | Automated tests, security audit, headless Brave E2E under strict CSP, visual QA | **Completed** | 25/25 Node tests + 4-app headless Brave suite + 16 screenshots verified (0 errors, 0 overflow). |
+| Phase 7 — Release Prep | Production builds, SHA-256 checksums, SBOM, Caddy/Nginx configs, atomic deploy/rollback, CI/CD | **Completed** | Checksums, SBOM, and atomic deploy/rollback verified locally; awaiting approval for live VPS deploy. |

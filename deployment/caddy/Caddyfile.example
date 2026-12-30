@@ -1,0 +1,59 @@
+# Echoes Web — Caddy Virtual Host Configuration Example
+# Include from your main Caddyfile (do NOT overwrite existing virtual hosts):
+#   import /etc/caddy/sites-enabled/echoes-web.caddy
+#
+# Set ECHOES_ROOT_DOMAIN in your environment (e.g. echoes.lwb.one for staging,
+# or echoes.<your-tld> for production). Never hardcode domains into app code.
+
+(echoes_security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "geolocation=(), camera=(), microphone=(self), interest-cohort=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob:; connect-src 'self' wss: ws: https:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		-Server
+	}
+}
+
+(echoes_static_app) {
+	encode zstd gzip
+	import echoes_security_headers
+
+	# Never cache entry points, service worker, or runtime config indefinitely
+	@nocache path / /index.html /sw.js /manifest.webmanifest /echoes-config.json
+	header @nocache Cache-Control "no-cache, no-store, must-revalidate"
+
+	# Cache icons and compiled locale bundles moderately with revalidation
+	@assets path /icons/* /locales/*
+	header @assets Cache-Control "public, max-age=86400"
+
+	# Health endpoint for deployment verification
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	# SPA route fallback
+	try_files {path} /index.html
+	file_server
+}
+
+{$ECHOES_ROOT_DOMAIN:echoes.lwb.one} {
+	root * /srv/www/echoes/portal/current
+	import echoes_static_app
+}
+
+calendar.{$ECHOES_ROOT_DOMAIN:echoes.lwb.one} {
+	root * /srv/www/echoes/calendar/current
+	import echoes_static_app
+}
+
+tasks.{$ECHOES_ROOT_DOMAIN:echoes.lwb.one} {
+	root * /srv/www/echoes/tasks/current
+	import echoes_static_app
+}
+
+notes.{$ECHOES_ROOT_DOMAIN:echoes.lwb.one} {
+	root * /srv/www/echoes/notes/current
+	import echoes_static_app
+}

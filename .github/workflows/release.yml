@@ -1,0 +1,67 @@
+name: Release & Approved Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment (staging or production)"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+      root_domain:
+        description: "Root domain (e.g. echoes.lwb.one)"
+        required: true
+        default: "echoes.lwb.one"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # actions/setup-node@v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af
+        with:
+          node-version: "22"
+
+      - name: Verify checks and tests before release build
+        run: |
+          node scripts/check-upstream
+          node scripts/test-all
+
+      - name: Build release artifacts
+        env:
+          ECHOES_ENV: ${{ inputs.environment }}
+          ECHOES_ROOT_DOMAIN: ${{ inputs.root_domain }}
+        run: node scripts/build-all
+
+      - name: Package versioned release tarball
+        run: tar -czf echoes-web-release.tar.gz -C dist .
+
+      # actions/upload-artifact@v4.4.3
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: echoes-web-release-${{ inputs.environment }}
+          path: |
+            echoes-web-release.tar.gz
+            dist/SHA256SUMS.txt
+            dist/sbom.json
+          retention-days: 90
+
+  prepare-deploy:
+    needs: build-release
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Release approval gate
+        run: |
+          echo "Release artifacts built and verified for environment=${{ inputs.environment }} domain=${{ inputs.root_domain }}."
+          echo "Configure GitHub Environment reviewers + SSH deploy key to enable automated upload, or deploy manually with deployment/scripts/deploy-release.sh."
