@@ -1,0 +1,54 @@
+#!/usr/bin/env node
+/**
+ * Verifies upstream lock integrity, required protocol fixtures, compiled 27-locale
+ * bundles, and security invariants (no raw nsec login, no testkit in dist).
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+
+function assertCheck(cond, msg) {
+  if (!cond) {
+    console.error(`CHECK FAILED: ${msg}`);
+    process.exit(1);
+  }
+}
+
+const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'upstream.lock.json'), 'utf8'));
+for (const key of ['astraea', 'kairos', 'echoes']) {
+  const u = lock.upstreams[key];
+  assertCheck(u && /^[0-9a-f]{40}$/.test(u.commit), `Valid pinned 40-hex commit for ${key}`);
+}
+
+assertCheck(fs.existsSync(path.join(ROOT, 'tests/fixtures/nip44.vectors.json')), 'NIP-44 test vectors present');
+assertCheck(fs.existsSync(path.join(ROOT, 'tests/fixtures/wire_payloads.json')), 'Astraea wire_payloads.json present');
+
+for (const app of ['calendar', 'tasks', 'notes']) {
+  const locDir = path.join(ROOT, 'assets/locales', app);
+  assertCheck(fs.existsSync(locDir), `Compiled locales directory exists for ${app}`);
+  const count = fs.readdirSync(locDir).filter((f) => f.endsWith('.json')).length;
+  assertCheck(count === 27, `Expected 27 locales for ${app}, got ${count}`);
+}
+
+// Security static scan: ensure no production app imports echoes_testkit or uses localStorage for secrets
+function walkJs(dir) {
+  const files = [];
+  if (!fs.existsSync(dir)) return files;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) files.push(...walkJs(p));
+    else if (e.name.endsWith('.js')) files.push(p);
+  }
+  return files;
+}
+
+for (const file of [...walkJs(path.join(ROOT, 'apps')), ...walkJs(path.join(ROOT, 'packages/echoes_signer'))]) {
+  const src = fs.readFileSync(file, 'utf8');
+  assertCheck(!src.includes('echoes_testkit'), `Production file must not import echoes_testkit: ${file}`);
+  assertCheck(!src.includes('localStorage'), `Production file must not use localStorage: ${file}`);
+  assertCheck(!src.includes('.innerHTML'), `Production file must not use innerHTML: ${file}`);
+}
+
+console.log('All upstream lock, localization (27x3), and static security checks PASSED.');

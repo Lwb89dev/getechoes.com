@@ -1,0 +1,15 @@
+{
+  "id": "dev.echoes.web.portal",
+  "name": "Echoes Workspace",
+  "short_name": "Echoes",
+  "description": "Decentralized, privacy-first Nostr productivity suite: Calendar, Tasks, and Notes.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#160C28",
+  "theme_color": "#160C28",
+  "icons": [
+    { "src": "./icons/notes-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icons/notes-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

@@ -1,0 +1,254 @@
+#!/usr/bin/env node
+/**
+ * Deterministic, zero-dependency production build script for Echoes Web.
+ * Builds 4 completely independent static web app bundles into `dist/`:
+ *   dist/portal/
+ *   dist/calendar/
+ *   dist/tasks/
+ *   dist/notes/
+ *
+ * Also:
+ * - Compiles all 27 upstream ARB locale bundles from upstream/{astraea,kairos,echoes}/lib/l10n
+ *   into per-app `locales/*.json` (falls back to committed `assets/locales/` if `upstream/` absent).
+ * - Copies & resizes original upstream icons (192x192, 512x512, maskable 512x512) into assets/icons/ and dist/<app>/icons/.
+ * - Generates configurable `echoes-config.json` from ECHOES_ROOT_DOMAIN (never hardcoded).
+ * - Produces SHA-256 release checksums (`dist/SHA256SUMS.txt`) and CycloneDX-style SBOM (`dist/sbom.json`).
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { deriveOriginsFromRootDomain, defaultCopy } from '../packages/echoes_core/config.js';
+
+const ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+const DIST = path.join(ROOT, 'dist');
+const ASSETS_ICONS = path.join(ROOT, 'assets', 'icons');
+const ASSETS_LOCALES = path.join(ROOT, 'assets', 'locales');
+
+const APP_MAP = {
+  calendar: { upstream: 'astraea', packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_storage', 'echoes_sync', 'echoes_design', 'echoes_platform'], integrations: ['astraea'] },
+  tasks: { upstream: 'kairos', packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_storage', 'echoes_sync', 'echoes_design', 'echoes_platform'], integrations: ['kairos'] },
+  notes: { upstream: 'echoes', packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_storage', 'echoes_sync', 'echoes_design', 'echoes_platform'], integrations: ['echoes'] },
+  portal: { upstream: null, packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_design'], integrations: ['astraea', 'kairos', 'echoes'] },
+};
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function copyDir(src, dest) {
+  ensureDir(dest);
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyDir(s, d);
+    else fs.copyFileSync(s, d);
+  }
+}
+
+function syncUpstreamIcons() {
+  ensureDir(ASSETS_ICONS);
+  const sources = [
+    ['calendar', path.join(ROOT, 'upstream/astraea/assets/icon/icon.png')],
+    ['tasks', path.join(ROOT, 'upstream/kairos/assets/icon/icon.png')],
+    ['notes', path.join(ROOT, 'upstream/echoes/assets/icon/icon.png')],
+  ];
+  const needGen = sources.some(([name, src]) => fs.existsSync(src) && !fs.existsSync(path.join(ASSETS_ICONS, `${name}-512.png`)));
+  if (needGen) {
+    const pyScript = `
+import sys, os
+from PIL import Image
+out_dir = sys.argv[1]
+pairs = [(sys.argv[i], sys.argv[i+1]) for i in range(2, len(sys.argv), 2)]
+for name, src in pairs:
+    if not os.path.exists(src): continue
+    im = Image.open(src).convert("RGBA")
+    im.resize((192, 192), Image.Resampling.LANCZOS).save(os.path.join(out_dir, f"{name}-192.png"), optimize=True)
+    im.resize((512, 512), Image.Resampling.LANCZOS).save(os.path.join(out_dir, f"{name}-512.png"), optimize=True)
+    # Maskable icon with 12% parchment safe-zone padding (#FCF8F0)
+    canvas = Image.new("RGBA", (512, 512), (0xFC, 0xF8, 0xF0, 255))
+    inner = im.resize((400, 400), Image.Resampling.LANCZOS)
+    canvas.paste(inner, (56, 56), inner)
+    canvas.save(os.path.join(out_dir, f"{name}-maskable-512.png"), optimize=True)
+`;
+    const args = ['-c', pyScript, ASSETS_ICONS, ...sources.flat()];
+    execFileSync('python3', args, { stdio: 'inherit' });
+  }
+}
+
+function compileUpstreamLocales() {
+  for (const [appId, info] of Object.entries(APP_MAP)) {
+    if (!info.upstream) continue;
+    const arbDir = path.join(ROOT, 'upstream', info.upstream, 'lib', 'l10n');
+    const outDir = path.join(ASSETS_LOCALES, appId);
+    if (!fs.existsSync(arbDir)) continue;
+    ensureDir(outDir);
+    for (const file of fs.readdirSync(arbDir)) {
+      const m = file.match(/^app_([a-z]{2})\.arb$/);
+      if (!m) continue;
+      const code = m[1];
+      const raw = JSON.parse(fs.readFileSync(path.join(arbDir, file), 'utf8'));
+      const clean = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (!k.startsWith('@') && typeof v === 'string') clean[k] = v;
+      }
+      fs.writeFileSync(path.join(outDir, `${code}.json`), JSON.stringify(clean));
+    }
+  }
+}
+
+function buildApp(appId, runtimeConfig) {
+  const info = APP_MAP[appId];
+  const srcApp = path.join(ROOT, 'apps', appId);
+  const outApp = path.join(DIST, appId);
+  ensureDir(outApp);
+
+  // Copy app entry files
+  copyDir(srcApp, outApp);
+
+  // Copy design tokens CSS directly to app root
+  fs.copyFileSync(path.join(ROOT, 'packages/echoes_design/tokens.css'), path.join(outApp, 'tokens.css'));
+
+  // Copy required shared packages (no echoes_testkit EVER enters dist!)
+  for (const pkg of info.packages) {
+    copyDir(path.join(ROOT, 'packages', pkg), path.join(outApp, 'packages', pkg));
+  }
+
+  // Copy required upstream integration codecs
+  for (const integ of info.integrations) {
+    copyDir(path.join(ROOT, 'integrations', integ), path.join(outApp, 'integrations', integ));
+  }
+
+  // Copy PWA icons
+  const iconsDest = path.join(outApp, 'icons');
+  ensureDir(iconsDest);
+  if (appId === 'portal') {
+    for (const name of ['calendar', 'tasks', 'notes']) {
+      for (const suffix of ['192', '512']) {
+        const src = path.join(ASSETS_ICONS, `${name}-${suffix}.png`);
+        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(iconsDest, `${name}-${suffix}.png`));
+      }
+    }
+  } else {
+    for (const [srcSuffix, destName] of [
+      [`${appId}-192.png`, 'icon-192.png'],
+      [`${appId}-512.png`, 'icon-512.png'],
+      [`${appId}-maskable-512.png`, 'icon-maskable-512.png'],
+    ]) {
+      const src = path.join(ASSETS_ICONS, srcSuffix);
+      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(iconsDest, destName));
+    }
+  }
+
+  // Copy compiled 27-language locale JSON bundles
+  const locSrc = path.join(ASSETS_LOCALES, appId);
+  if (fs.existsSync(locSrc)) {
+    copyDir(locSrc, path.join(outApp, 'locales'));
+  }
+
+  // Write validated runtime config (empty origins if unconfigured so browser derives dynamically)
+  fs.writeFileSync(path.join(outApp, 'echoes-config.json'), JSON.stringify(runtimeConfig, null, 2));
+}
+
+function collectFiles(dir, base = dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...collectFiles(full, base));
+    else out.push(path.relative(base, full));
+  }
+  return out.sort();
+}
+
+function generateChecksumsAndSbom() {
+  const files = collectFiles(DIST).filter((f) => f !== 'SHA256SUMS.txt' && f !== 'sbom.json');
+  const lines = [];
+  let totalBytes = 0;
+  const appSizes = {};
+
+  for (const rel of files) {
+    const buf = fs.readFileSync(path.join(DIST, rel));
+    totalBytes += buf.length;
+    const appKey = rel.split(path.sep)[0];
+    appSizes[appKey] = (appSizes[appKey] || 0) + buf.length;
+    const hash = crypto.createHash('sha256').update(buf).digest('hex');
+    lines.push(`${hash}  ${rel.replaceAll(path.sep, '/')}`);
+  }
+  fs.writeFileSync(path.join(DIST, 'SHA256SUMS.txt'), `${lines.join('\n')}\n`);
+
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const lockJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'upstream.lock.json'), 'utf8'));
+  const sbom = {
+    bomFormat: 'CycloneDX',
+    specVersion: '1.5',
+    version: 1,
+    metadata: {
+      timestamp: new Date().toISOString(),
+      component: {
+        name: pkgJson.name,
+        version: pkgJson.version,
+        type: 'application',
+        licenses: [{ license: { id: pkgJson.license } }],
+      },
+    },
+    components: [], // Zero third-party runtime dependencies
+    externalReferences: Object.entries(lockJson.upstreams).map(([k, u]) => ({
+      type: 'vcs',
+      comment: `${k} (${u.latestTag} @ ${u.commit})`,
+      url: u.repoUrl,
+    })),
+    properties: [
+      { name: 'third_party_runtime_dependencies', value: '0' },
+      { name: 'total_dist_bytes', value: String(totalBytes) },
+      ...Object.entries(appSizes).map(([k, v]) => ({ name: `dist_bytes_${k}`, value: String(v) })),
+    ],
+  };
+  fs.writeFileSync(path.join(DIST, 'sbom.json'), JSON.stringify(sbom, null, 2));
+  return { totalBytes, appSizes, fileCount: files.length };
+}
+
+function main() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const rootDomain = process.env.ECHOES_ROOT_DOMAIN || '';
+  const environment = process.env.ECHOES_ENV || (rootDomain ? 'production' : 'dynamic');
+
+  let runtimeConfig = {
+    version: pkg.version,
+    environment,
+    copy: defaultCopy(),
+  };
+  if (rootDomain) {
+    const derived = deriveOriginsFromRootDomain(rootDomain, process.env.ECHOES_PROTOCOL || 'https:');
+    runtimeConfig = {
+      ...runtimeConfig,
+      rootDomain: derived.rootDomain,
+      origins: {
+        portal: derived.portal,
+        calendar: derived.calendar,
+        tasks: derived.tasks,
+        notes: derived.notes,
+      },
+    };
+  }
+
+  // Selective app build support (`ECHOES_APP=calendar node scripts/build-all`)
+  const requestedApp = process.env.ECHOES_APP || process.argv[2];
+  const targets = requestedApp && APP_MAP[requestedApp] ? [requestedApp] : Object.keys(APP_MAP);
+
+  syncUpstreamIcons();
+  compileUpstreamLocales();
+  ensureDir(DIST);
+
+  for (const appId of targets) {
+    buildApp(appId, runtimeConfig);
+  }
+
+  const stats = generateChecksumsAndSbom();
+  console.log(`Built [${targets.join(', ')}] -> dist/ (${stats.fileCount} files, ${(stats.totalBytes / 1024).toFixed(1)} KB total)`);
+  for (const [k, v] of Object.entries(stats.appSizes)) {
+    console.log(`  - ${k}: ${(v / 1024).toFixed(1)} KB`);
+  }
+}
+
+main();

@@ -1,0 +1,52 @@
+#!/usr/bin/env node
+/**
+ * Audits read-only upstream clones in `upstream/{astraea,kairos,echoes}` against `upstream.lock.json`
+ * and outputs a structured compatibility report.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'upstream.lock.json'), 'utf8'));
+
+let drift = false;
+const report = [];
+
+for (const [key, meta] of Object.entries(lock.upstreams)) {
+  const dir = path.join(ROOT, 'upstream', key);
+  if (!fs.existsSync(dir)) {
+    report.push({ repo: key, status: 'not_cloned', lockedCommit: meta.commit, latestTag: meta.latestTag });
+    continue;
+  }
+  const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const tag = execFileSync('git', ['-C', dir, 'tag', '--sort=-creatordate'], { encoding: 'utf8' }).trim().split('\n')[0] || '';
+  const arbCount = fs.readdirSync(path.join(dir, 'lib', 'l10n')).filter((f) => f.endsWith('.arb')).length;
+  const match = head === meta.commit;
+  if (!match) drift = true;
+
+  let changedProtocolFiles = [];
+  if (!match) {
+    try {
+      const diffOut = execFileSync('git', ['-C', dir, 'diff', '--name-only', `${meta.commit}..${head}`], { encoding: 'utf8' });
+      changedProtocolFiles = diffOut
+        .split('\n')
+        .filter((f) => /^lib\/(models|services|utils|l10n)\//.test(f));
+    } catch { /* ignore */ }
+  }
+
+  report.push({
+    repo: key,
+    status: match ? 'in_sync' : 'upstream_changed',
+    lockedCommit: meta.commit,
+    actualCommit: head,
+    lockedTag: meta.latestTag,
+    actualTag: tag,
+    arbLocales: arbCount,
+    changedProtocolFiles,
+  });
+}
+
+console.log(JSON.stringify({ auditedAt: new Date().toISOString(), drift, report }, null, 2));
+process.exit(drift ? 2 : 0);
