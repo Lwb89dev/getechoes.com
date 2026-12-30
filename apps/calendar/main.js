@@ -93,6 +93,11 @@ function isMirroredTask(ev) {
   return typeof ev.description === 'string' && (ev.description.startsWith('Task from Echoes Tasks') || ev.description === 'Kairos task');
 }
 
+/** Settings that belong to one account and must not carry over to the next one. */
+function defaultAccountSettings() {
+  return { relays: [...DEFAULT_CALENDAR_RELAYS], relaysCustomized: false, homeRelayUrl: null };
+}
+
 class CalendarApp {
   constructor() {
     this.logger = new DiagnosticsLogger(APP_ID);
@@ -130,13 +135,11 @@ class CalendarApp {
       lastDeletedUndo: null,
       hasUnsavedEdit: false,
       settings: {
+        ...defaultAccountSettings(),
         theme: 'dark',
         accent: 'bitcoin',
         locale: 'system',
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-        relays: [...DEFAULT_CALENDAR_RELAYS],
-        relaysCustomized: false,
-        homeRelayUrl: null,
         notificationsEnabled: true,
         profileClientId: DEFAULT_PROFILE_CLIENT_ID,
         customProfileTemplate: '',
@@ -286,14 +289,26 @@ class CalendarApp {
 
   async openAccountWorkspace(pubkeyHex) {
     if (this.syncEngine) this.syncEngine.dispose();
+    const previousPubkey = this.storage?.pubkeyHex;
     if (this.storage) await this.storage.close();
 
     this.storage = await new AccountStorage(APP_ID, pubkeyHex).open();
+    // Relays chosen before the first sign-in are kept
+    if (previousPubkey && previousPubkey !== this.storage.pubkeyHex) {
+      Object.assign(this.state.settings, defaultAccountSettings());
+      this.state.events = [];
+      this.state.selectedEventId = null;
+      this.state.searchQuery = '';
+      this.state.lastSyncSummary = null;
+      this.state.lastDeletedUndo = null;
+    }
     this.storage.onTabEvent((msg) => {
       if (msg.type === 'record_updated' || msg.type === 'record_deleted') {
         this.reloadEvents().catch(() => {});
-      } else if (msg.type === 'locked') {
-        this.render();
+      } else if (msg.type === 'locked' || msg.type === 'encryption_changed') {
+        this.reloadEvents().catch(() => {});
+      } else if (msg.type === 'data_wiped') {
+        window.location.reload();
       }
     });
 
@@ -331,6 +346,7 @@ class CalendarApp {
         else this.renderSidebar();
         return res;
       },
+      redeliver: (event, relays) => this.relayPool.publishEvent(relays, event),
       processQueueItem: async (item, relays) => {
         const rec = await this.storage.getRecord(item.recordId);
         if (!rec) return { done: true };
@@ -347,8 +363,10 @@ class CalendarApp {
   }
 
   async discoverUserRelaysAndSync(pubkeyHex, userInitiated = false) {
+    const { storage } = this;
     try {
       const nip65 = await fetchNip65Relays(this.relayPool, pubkeyHex, this.getAllRelays());
+      if (this.storage !== storage) return; // The account was switched meanwhile
       if (nip65.length > 0) {
         const merged = sanitizeRelayList([...this.state.settings.relays, ...nip65], 16);
         if (merged.length !== this.state.settings.relays.length) {
@@ -362,9 +380,10 @@ class CalendarApp {
   }
 
   async refreshProfile(pubkeyHex) {
+    const { storage } = this;
     try {
       const profile = await fetchProfile(this.relayPool, pubkeyHex, this.getAllRelays());
-      if (profile) {
+      if (profile && this.storage === storage) {
         this.state.profile = profile;
         await this.storage.setKv('profile', profile);
         this.updateChromeState();
@@ -1635,9 +1654,16 @@ class CalendarApp {
         this.toast.show('Signer disconnected. Local device data preserved.', { tone: 'info' });
       },
       onDeleteLocalData: async () => {
-        await this.storage.deleteAllLocalData();
-        await this.openAccountWorkspace(this.signerManager.getState().pubkeyHex);
-        this.toast.show('Local calendar data deleted from this browser.', { tone: 'warn' });
+        // Also forget the session: it could decrypt and download everything again
+        await this.signerManager.disconnect();
+        await this.sessionStore.clearSession();
+        const error = await this.storage.deleteAllLocalData().then(() => null, (err) => err);
+        await this.openAccountWorkspace(null);
+        if (error) {
+          this.toast.show(`Signed out, but the local data is not deleted yet. ${error.message}.`, { tone: 'error' });
+          return;
+        }
+        this.toast.show('Local calendar data deleted from this browser. You are signed out.', { tone: 'warn' });
       },
     });
   }

@@ -1,16 +1,24 @@
 # Echoes Web — Nginx Virtual Host Configuration Example
 # Place in /etc/nginx/sites-available/echoes-web.conf and symlink to sites-enabled/
 # ONLY after reviewing existing virtual hosts and obtaining approval.
-# Replace __ECHOES_ROOT_DOMAIN__ (e.g. getechoes.com for production or echoes.lwb.one for staging) and TLS paths.
+# Replace __ECHOES_ROOT_DOMAIN__ (e.g. getechoes.one for production or echoes.lwb.one for staging) and TLS paths.
 
 map $uri $echoes_cache_control {
-    default                      "public, max-age=3600";
+    default                      "no-cache"; # Revalidate, so that modules of two releases never mix
     ~^/$                         "no-cache, no-store, must-revalidate";
     ~^/index\.html$              "no-cache, no-store, must-revalidate";
     ~^/sw\.js$                   "no-cache, no-store, must-revalidate";
     ~^/manifest\.webmanifest$    "no-cache, no-store, must-revalidate";
     ~^/echoes-config\.json$      "no-cache, no-store, must-revalidate";
     ~^/(icons|locales)/          "public, max-age=86400";
+}
+
+# Redirect plain HTTP
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __ECHOES_ROOT_DOMAIN__ calendar.__ECHOES_ROOT_DOMAIN__ tasks.__ECHOES_ROOT_DOMAIN__ notes.__ECHOES_ROOT_DOMAIN__;
+    return 301 https://$host$request_uri;
 }
 
 # Portal (root domain)

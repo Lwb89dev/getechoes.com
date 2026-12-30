@@ -55,6 +55,11 @@ function toDatetimeLocal(isoUtc) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/** Settings that belong to one account and must not carry over to the next one. */
+function defaultAccountSettings() {
+  return { relays: [...DEFAULT_TASKS_RELAYS], homeRelayUrl: null };
+}
+
 class TasksApp {
   constructor() {
     this.logger = new DiagnosticsLogger(APP_ID);
@@ -89,10 +94,9 @@ class TasksApp {
       profile: null,
       hasUnsavedEdit: false,
       settings: {
+        ...defaultAccountSettings(),
         theme: 'dark',
         locale: 'system',
-        relays: [...DEFAULT_TASKS_RELAYS],
-        homeRelayUrl: null,
         notificationsEnabled: true,
         profileClientId: DEFAULT_PROFILE_CLIENT_ID,
         customProfileTemplate: '',
@@ -201,12 +205,23 @@ class TasksApp {
 
   async openAccountWorkspace(pubkeyHex) {
     if (this.syncEngine) this.syncEngine.dispose();
+    const previousPubkey = this.storage?.pubkeyHex;
     if (this.storage) await this.storage.close();
 
     this.storage = await new AccountStorage(APP_ID, pubkeyHex).open();
+    // Relays chosen before the first sign-in are kept
+    if (previousPubkey && previousPubkey !== this.storage.pubkeyHex) {
+      Object.assign(this.state.settings, defaultAccountSettings());
+      this.state.tasks = [];
+      this.state.selectedTaskId = null;
+      this.state.multiSelected.clear();
+      this.state.tagFilter = null;
+      this.state.searchQuery = '';
+    }
     this.storage.onTabEvent((msg) => {
       if (msg.type === 'record_updated' || msg.type === 'record_deleted') this.reloadTasks().catch(() => {});
-      else if (msg.type === 'locked') this.render();
+      else if (msg.type === 'locked' || msg.type === 'encryption_changed') this.reloadTasks().catch(() => {});
+      else if (msg.type === 'data_wiped') window.location.reload();
     });
 
     const saved = await this.storage.getKv('settings');
@@ -231,6 +246,7 @@ class TasksApp {
         if (res.mergedCount > 0) await this.reloadTasks();
         return res;
       },
+      redeliver: (event, relays) => this.relayPool.publishEvent(relays, event),
       processQueueItem: async (item, relays) => {
         const rec = await this.storage.getRecord(item.recordId);
         if (!rec) return { done: true };
@@ -247,8 +263,10 @@ class TasksApp {
   }
 
   async discoverUserRelaysAndSync(pubkeyHex, userInitiated = false) {
+    const { storage } = this;
     try {
       const nip65 = await fetchNip65Relays(this.relayPool, pubkeyHex, this.getAllRelays());
+      if (this.storage !== storage) return; // The account was switched meanwhile
       if (nip65.length > 0) {
         this.state.settings.relays = sanitizeRelayList([...this.state.settings.relays, ...nip65], 12);
         await this.storage.setKv('settings', this.state.settings);
@@ -259,9 +277,10 @@ class TasksApp {
   }
 
   async refreshProfile(pubkeyHex) {
+    const { storage } = this;
     try {
       const profile = await fetchProfile(this.relayPool, pubkeyHex, this.getAllRelays());
-      if (profile) {
+      if (profile && this.storage === storage) {
         this.state.profile = profile;
         await this.storage.setKv('profile', profile);
         this.updateChromeState();
@@ -1028,9 +1047,16 @@ class TasksApp {
         this.toast.show('Signer disconnected. Local data preserved.', { tone: 'info' });
       },
       onDeleteLocalData: async () => {
-        await this.storage.deleteAllLocalData();
-        await this.openAccountWorkspace(this.signerManager.getState().pubkeyHex);
-        this.toast.show('Local tasks deleted from this browser.', { tone: 'warn' });
+        // Also forget the session: it could decrypt and download everything again
+        await this.signerManager.disconnect();
+        await this.sessionStore.clearSession();
+        const error = await this.storage.deleteAllLocalData().then(() => null, (err) => err);
+        await this.openAccountWorkspace(null);
+        if (error) {
+          this.toast.show(`Signed out, but the local data is not deleted yet. ${error.message}.`, { tone: 'error' });
+          return;
+        }
+        this.toast.show('Local tasks deleted from this browser. You are signed out.', { tone: 'warn' });
       },
     });
   }

@@ -11,8 +11,8 @@
 
 import {
   getDTag,
-  isAuthenticNostrEvent,
-  selectNewestPerCoordinate,
+  groupCandidatesByCoordinate,
+  newestAuthenticEvents,
 } from '../../packages/echoes_nostr/event.js';
 import { PullIndex } from '../../packages/echoes_storage/pull_index.js';
 import {
@@ -46,6 +46,8 @@ export class TasksSyncService {
       return { done: true, skippedForeign: true };
     }
 
+    const publications = []; // For the relays that did not accept, see SyncEngine
+
     // Case 1: Pinned localOnly — retract prior Nostr task event + calendar mirror if present
     if (task.localOnly) {
       if (task.nostrEventId) {
@@ -57,9 +59,10 @@ export class TasksSyncService {
         });
         const res = await this.relayPool.publishEvent(relays, delSigned, { mode: 'any' });
         if (!res.ok) return { done: false, error: 'Failed to retract local-only task from relays' };
+        publications.push(res);
       }
       if (task.calendarNostrEventId || task.calendarMirrorRetractionPending) {
-        await this._retractCalendarMirror(task, relays, pubkey);
+        await this._retractCalendarMirror(task, relays, pubkey, publications);
       }
       const cur = await this.storage.getRecord(task.id);
       if (cur && cur.updatedAt === task.updatedAt) {
@@ -71,7 +74,7 @@ export class TasksSyncService {
           calendarMirrorRetractionPending: false,
         });
       }
-      return { done: true };
+      return { done: true, publications };
     }
 
     // Case 2: Publish task (or encrypted tombstone when deleted === true)
@@ -84,10 +87,9 @@ export class TasksSyncService {
       tags: [['d', taskDTag(task.id)]],
       content: ciphertext,
     });
-    const pubRes = await this.relayPool.publishEvent(relays, signed, { mode: 'all' });
-    if (!pubRes.ok) {
-      return { done: false, error: `Only ${pubRes.accepted.length}/${pubRes.total} relays acknowledged task` };
-    }
+    const pubRes = await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+    if (!pubRes.ok) return { done: false, error: 'No relay accepted the task' };
+    publications.push(pubRes);
 
     // Send NIP-09 `['e', prevId]` on deletion (never deleting the coordinate `a` tag)
     if (task.deleted && previousEventId && previousEventId !== signed.id) {
@@ -108,13 +110,13 @@ export class TasksSyncService {
     let calendarEventId = task.calendarNostrEventId;
     let mirrorRetractionPending = task.calendarMirrorRetractionPending;
     if (shouldMirrorToCalendar(task)) {
-      const mId = await this._publishCalendarMirror(task, relays, pubkey);
+      const mId = await this._publishCalendarMirror(task, relays, pubkey, publications);
       if (mId) {
         calendarEventId = mId;
         mirrorRetractionPending = false;
       }
     } else if (task.calendarNostrEventId || task.calendarMirrorRetractionPending) {
-      const retracted = await this._retractCalendarMirror(task, relays, pubkey);
+      const retracted = await this._retractCalendarMirror(task, relays, pubkey, publications);
       if (retracted) {
         calendarEventId = null;
         mirrorRetractionPending = false;
@@ -135,10 +137,10 @@ export class TasksSyncService {
       });
     }
 
-    return { done: true, eventId: signed.id, calendarEventId };
+    return { done: true, eventId: signed.id, calendarEventId, publications };
   }
 
-  async _publishCalendarMirror(task, relays, pubkey) {
+  async _publishCalendarMirror(task, relays, pubkey, publications) {
     try {
       const mirrorJson = buildAstraeaMirrorEventJson(task, { deleted: false });
       const ct = await this.signerManager.nip44Encrypt(pubkey, JSON.stringify(mirrorJson));
@@ -148,7 +150,8 @@ export class TasksSyncService {
         tags: [['d', mirrorCalendarDTag(task.id)]],
         content: ct,
       });
-      const res = await this.relayPool.publishEvent(relays, signed, { mode: 'all' });
+      const res = await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+      publications.push(res);
       return res.ok ? signed.id : null;
     } catch (err) {
       this.logger?.warn('tasks-sync', 'Astraea calendar mirror publish failed', { error: err?.message });
@@ -156,7 +159,7 @@ export class TasksSyncService {
     }
   }
 
-  async _retractCalendarMirror(task, relays, pubkey) {
+  async _retractCalendarMirror(task, relays, pubkey, publications) {
     try {
       const prevMirrorId = task.calendarNostrEventId;
       const tombstoneJson = buildAstraeaMirrorEventJson(task, { deleted: true });
@@ -167,7 +170,8 @@ export class TasksSyncService {
         tags: [['d', mirrorCalendarDTag(task.id)]],
         content: ct,
       });
-      const res = await this.relayPool.publishEvent(relays, signed, { mode: 'all' });
+      const res = await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+      publications.push(res);
       if (prevMirrorId && prevMirrorId !== signed.id) {
         const delSigned = await this.signerManager.signEvent({
           kind: TASK_DELETION_KIND,
@@ -189,7 +193,7 @@ export class TasksSyncService {
     const pubkey = this.signerManager.getState().pubkeyHex;
     if (!pubkey) return { mergedCount: 0 };
 
-    const { events, truncated, incompleteRelays } = await this.relayPool.fetchAllEvents(
+    const { eventsByRelay, truncated, incompleteRelays } = await this.relayPool.fetchAllEvents(
       relays,
       { kinds: [TASK_EVENT_KIND], authors: [pubkey] },
       {
@@ -203,18 +207,18 @@ export class TasksSyncService {
       this.logger?.warn('tasks-sync', 'Partial remote history', { truncated, incompleteRelays: incompleteRelays.length });
     }
 
-    const newest = selectNewestPerCoordinate(events, {
-      dPrefix: TASK_DTAG_PREFIX,
-      maxCoordinates: MAX_TASKS,
-    });
-
     const pullIndex = await PullIndex.load(this.storage, PULL_INDEX_KEY);
+    const tasks = newestAuthenticEvents(
+      groupCandidatesByCoordinate(Object.values(eventsByRelay), {
+        dPrefix: TASK_DTAG_PREFIX,
+        maxCoordinates: MAX_TASKS * 2,
+      }),
+      { expectedPubkey: pubkey, expectedKind: TASK_EVENT_KIND, maxContentChars: 90_000 },
+      { findKnown: (ev) => pullIndex.findUnchanged(getDTag(ev), ev.id) }
+    );
     let mergedCount = 0;
-    for (const ev of newest.values()) {
-      if (await pullIndex.findUnchanged(getDTag(ev), ev.id)) continue;
-      if (!(await isAuthenticNostrEvent(ev, { expectedPubkey: pubkey, expectedKind: TASK_EVENT_KIND, maxContentChars: 90_000 }))) {
-        continue;
-      }
+    for await (const { ev, known } of tasks) {
+      if (known) continue;
       const rawDTag = getDTag(ev);
       try {
         const plain = await this.signerManager.nip44Decrypt(pubkey, ev.content);

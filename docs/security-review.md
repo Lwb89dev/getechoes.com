@@ -1,6 +1,6 @@
 # Security Architecture & Threat Model Review
 
-Status: **Verified (Phase 6 Complete — Zero Critical or High Findings Remaining)**
+Status: **Audited 2026-12-30. No known Critical or High finding is open.** This was an internal review by reading and testing the code, not an independent audit. See section 4 for the findings and section 5 for what remains.
 
 ## 1. Security Invariants Verified
 
@@ -34,3 +34,37 @@ Status: **Verified (Phase 6 Complete — Zero Critical or High Findings Remainin
 - [x] Diagnostics redaction test verifying zero sensitive fields appear in exported logs
 - [x] Static secret scan & forbidden-pattern check (no `nsec` login, no `localStorage`, no `innerHTML`, no `echoes_testkit` in prod)
 - [x] Real headless browser verification under strict production CSP
+- [x] Regression tests for the December 2026 findings (`tests/security/hardening.test.js`), each confirmed to fail on the code before the fix
+- [x] Encryption switch, locking and wipe with several tabs open, and offline start of Calendar, Tasks and Notes, in a real browser
+
+## 4. Findings of December 2026 (all fixed)
+
+| Severity | Finding | Fix |
+|---|---|---|
+| High | Anyone who knew the id of a note shared with a user, such as another recipient, could overwrite it, become its owner and receive the user's later edits | Only the recorded owner can update a shared note |
+| Medium | A collaborator's edit proposal could name a blob on the owner's device, which was then uploaded and shared with them | `localPath` is dropped from everything received; only blobs added on this device are uploaded |
+| Medium | A crafted note body could freeze the tab (exponential and quadratic regular expressions) | Bounded, unambiguous expressions |
+| Medium | One relay could hide genuine records behind forged ones, because duplicates were dropped before signatures were checked | Newest event per relay is tried in turn until one is authentic, and an id seen before must still match its event; one relay cannot fill the whole fetch budget |
+| Medium | With several tabs open, another tab kept writing plaintext after local encryption was enabled; attachments were never encrypted; queued note deletions held the whole note | State is checked in the transaction of every write; attachments are encrypted; the queue holds ids only |
+| Medium | Closing the tab while encryption was being disabled made records unreadable | Records and encryption state change in one transaction; attachments already decrypted are encrypted again at the next unlock |
+| Medium | "Delete Local Data" left the data in place while another tab was open, and kept the signer session | Other tabs release the database and reload; the session is removed; a blocked deletion is reported |
+| Medium | Deletions and share revocations were reported as done even if no relay accepted them | They stay queued and are retried |
+| Medium | An edit made while the same item was being published could be dropped from the sync queue | Queue entries carry a revision |
+| Medium | A Portal refresh still running during an account switch could write one account's data into the other's cache | A refresh stops when its account is no longer active |
+| Medium | While switching accounts, the signer of the new account could publish the previous account's queued notes, or drop its queued events and tasks | Sync stops unless the signer belongs to the open account |
+| Medium | A Formstr event by another author could replace one of the user's own events | Records of another author are never replaced |
+| Low | Relays, home relay, upload server and an open edit conflict carried over to the next account signed in | They are reset on an account switch |
+| Low | One own calendar event with an impossible date aborted every later pull | Dates are range-checked |
+| Low | Opening a note contacted servers chosen by another person, revealing the reader's IP address, even after the sharing had ended | Attachments load after a click unless they are on a built-in host or the user's own upload server |
+| Low | Tasks and Notes did not cache their modules, so they did not start offline; the Nginx example served scripts with the wrong type; deployment scripts and the release workflow did not validate or quote their inputs | Fixed |
+
+## 5. Residual risks
+
+- Local encryption does not cover settings, sync metadata (ids and times), or the Portal's dashboard cache.
+- A NIP-46 client key is stored unencrypted in IndexedDB. It can ask the remote signer to act until the user signs out or revokes it there.
+- The secp256k1 code is not independently audited and not constant-time. It only handles ephemeral keys.
+- Relays can withhold events, and a hostile relay can still use up part of the limits on inbound shares and coordinates.
+- Whoever serves the site can change its code. Published checksums only help people who compare them.
+- If sending an update to one recipient of a shared note fails, it is not retried until the next edit.
+- Calendar and Tasks count an item as published once one relay accepts it. The other relays get the same signed event later, while the app is open, for up to 7 days; after that they lack that version until the next edit.
+- The Nginx and Caddy examples were reviewed but not run.

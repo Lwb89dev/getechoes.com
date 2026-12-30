@@ -38,13 +38,13 @@ test('Nostr profile client URL builder prioritizes Fire Wisp (hex) first, Amethy
   assert.equal(buildProfileUrl('firewisp', 'not-an-npub'), null);
 });
 
-test('Ecosystem domain config derives getechoes.com origins including future Nostr Mail slot', () => {
-  const origins = deriveOriginsFromRootDomain('getechoes.com');
-  assert.equal(origins.portal, 'https://getechoes.com');
-  assert.equal(origins.calendar, 'https://calendar.getechoes.com');
-  assert.equal(origins.tasks, 'https://tasks.getechoes.com');
-  assert.equal(origins.notes, 'https://notes.getechoes.com');
-  assert.equal(origins.mail, 'https://mail.getechoes.com');
+test('Ecosystem domain config derives getechoes.one origins including future Nostr Mail slot', () => {
+  const origins = deriveOriginsFromRootDomain('getechoes.one');
+  assert.equal(origins.portal, 'https://getechoes.one');
+  assert.equal(origins.calendar, 'https://calendar.getechoes.one');
+  assert.equal(origins.tasks, 'https://tasks.getechoes.one');
+  assert.equal(origins.notes, 'https://notes.getechoes.one');
+  assert.equal(origins.mail, 'https://mail.getechoes.one');
 });
 
 test('Roadstr PWA intent URI matches Astraea geo: contract with OpenStreetMap fallback', () => {

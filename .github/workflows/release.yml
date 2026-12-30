@@ -12,9 +12,9 @@ on:
           - staging
           - production
       root_domain:
-        description: "Root domain (e.g. getechoes.com or echoes.lwb.one)"
+        description: "Root domain (e.g. getechoes.one or echoes.lwb.one)"
         required: true
-        default: "getechoes.com"
+        default: "getechoes.one"
         type: string
 
 permissions:
@@ -62,6 +62,9 @@ jobs:
     environment: ${{ inputs.environment }}
     steps:
       - name: Release approval gate
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          ROOT_DOMAIN: ${{ inputs.root_domain }}
         run: |
-          echo "Release artifacts built and verified for environment=${{ inputs.environment }} domain=${{ inputs.root_domain }}."
+          echo "Release artifacts built and verified for environment=$TARGET_ENV domain=$ROOT_DOMAIN."
           echo "Configure GitHub Environment reviewers + SSH deploy key to enable automated upload, or deploy manually with deployment/scripts/deploy-release.sh."

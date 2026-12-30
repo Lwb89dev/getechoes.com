@@ -41,7 +41,15 @@ export function eventDTag(id) {
   return `${CALENDAR_DTAG_PREFIX}${id}`;
 }
 
+/** Largest time a JavaScript Date can hold; `toISOString()` throws beyond it. */
+export const MAX_DATE_MS = 8.64e15;
+
 export function parseTimestampMs(raw, fallbackMs = Date.now()) {
+  const ms = parseRawTimestampMs(raw);
+  return Math.abs(ms) <= MAX_DATE_MS ? ms : fallbackMs;
+}
+
+function parseRawTimestampMs(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     // Handle Unix seconds defensively alongside epoch milliseconds
     return Math.abs(raw) > 1e11 ? Math.trunc(raw) : Math.trunc(raw * 1000);
@@ -57,7 +65,7 @@ export function parseTimestampMs(raw, fallbackMs = Date.now()) {
       return Math.abs(num) > 1e11 ? Math.trunc(num) : Math.trunc(num * 1000);
     }
   }
-  return fallbackMs;
+  return NaN;
 }
 
 export function parsePlace(raw) {

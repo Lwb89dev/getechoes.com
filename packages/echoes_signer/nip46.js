@@ -254,8 +254,6 @@ export class Nip46Signer {
   async _handleIncomingEvent(ev) {
     if (!this.session || !ev || typeof ev.id !== 'string') return;
     if (this.seenEventIds.has(ev.id)) return;
-    if (this.seenEventIds.size > 2000) this.seenEventIds.clear();
-    this.seenEventIds.add(ev.id);
 
     const clientPub = this.session.clientPublicKeyHex;
     if (getTagValue(ev, 'p') !== clientPub) return;
@@ -267,7 +265,10 @@ export class Nip46Signer {
       expectedKind: NIP46_RPC_KIND,
       maxContentChars: NIP46_MAX_RESPONSE_CHARS,
     });
-    if (!authentic) return;
+    // Remember ids only once authentic: a forged copy must not suppress the real response
+    if (!authentic || this.seenEventIds.has(ev.id)) return;
+    if (this.seenEventIds.size > 2000) this.seenEventIds.clear();
+    this.seenEventIds.add(ev.id);
 
     let plaintext;
     try {

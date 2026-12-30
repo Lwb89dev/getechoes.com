@@ -20,6 +20,39 @@ import {
 } from './model.js';
 
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const LOCAL_BLOB_PREFIX = 'local_att_';
+const BUILT_IN_HOSTS = new Set(BUILT_IN_UPLOAD_PROVIDERS.map((p) => new URL(p.baseUrl).host));
+
+/** Reads a response body, giving up as soon as it exceeds `maxBytes`. */
+async function readBounded(res, maxBytes) {
+  const tooLarge = () => new Error('Remote attachment exceeds 50 MiB limit');
+  if (Number(res.headers.get('content-length') || 0) > maxBytes) throw tooLarge();
+  if (!res.body?.getReader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > maxBytes) throw tooLarge();
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
 
 function base64UrlNoPad(str) {
   return base64Encode(new TextEncoder().encode(str))
@@ -46,7 +79,7 @@ function extForMime(mime) {
 }
 
 export class AttachmentService {
-  constructor({ storage, signerManager, fetchImpl = globalThis.fetch }) {
+  constructor({ storage, signerManager, fetchImpl = (...args) => globalThis.fetch(...args) }) {
     this.storage = storage;
     this.signerManager = signerManager;
     this.fetchImpl = fetchImpl;
@@ -73,7 +106,7 @@ export class AttachmentService {
   async createLocalAttachment(bytes, { type, mimeType, durationSeconds = null }) {
     this.validateAttachmentFile(bytes, mimeType, type);
     const id = uuidV4();
-    const localBlobKey = `local_att_${id}`;
+    const localBlobKey = `${LOCAL_BLOB_PREFIX}${id}`;
     await this.storage.putBlob(localBlobKey, { bytes, mimeType });
     return {
       id,
@@ -98,6 +131,9 @@ export class AttachmentService {
    * Never uploads plaintext private attachments.
    */
   async encryptAndUpload(attachment, provider = BUILT_IN_UPLOAD_PROVIDERS[0]) {
+    if (attachment.localPath && !attachment.localPath.startsWith(LOCAL_BLOB_PREFIX)) {
+      throw new Error('Invalid local attachment reference');
+    }
     const localBlob = attachment.localPath
       ? await this.storage.getBlob(attachment.localPath)
       : attachment.sha256OfEncrypted
@@ -234,11 +270,30 @@ export class AttachmentService {
   }
 
   /**
+   * Returns the host to ask the user about before downloading, or null if none is needed.
+   * Whoever shares a note or proposes an edit chooses the URL, so loading it automatically would
+   * tell a server of their choice the reader's IP address and when the note was opened. Only the
+   * built-in hosts and the user's own `uploadProvider` are trusted; whether the note is shared
+   * does not matter, because an attachment stays in it after the sharing has ended.
+   */
+  async hostNeedingConsent(attachment, uploadProvider = null) {
+    const url = requireHttpsUrl(attachment.url);
+    if (!url || BUILT_IN_HOSTS.has(new URL(url).host)) return null;
+    const ownServer = requireHttpsUrl(uploadProvider?.baseUrl);
+    if (ownServer && new URL(ownServer).host === new URL(url).host) return null;
+    if (attachment.sha256OfEncrypted && (await this.storage.getBlob(`cache_${attachment.sha256OfEncrypted}`))) return null;
+    return new URL(url).host;
+  }
+
+  /**
    * Resolves decrypted bytes for an attachment (from local IndexedDB cache or HTTPS download
    * with strict SHA-256 pre-decrypt integrity verification).
    */
   async loadDecryptedBytes(attachment) {
-    if (attachment.localPath) {
+    if (attachment.type === 'image' && !isSafeRasterImageMime(attachment.mimeType)) {
+      throw new Error('Unsupported or unsafe image type');
+    }
+    if (attachment.localPath?.startsWith(LOCAL_BLOB_PREFIX)) {
       const local = await this.storage.getBlob(attachment.localPath);
       if (local?.bytes) return local.bytes instanceof Uint8Array ? local.bytes : new Uint8Array(local.bytes);
     }
@@ -251,13 +306,7 @@ export class AttachmentService {
 
     const res = await this.fetchImpl(safeUrl, { method: 'GET' });
     if (!res.ok) throw new Error(`Attachment download failed (${res.status})`);
-    const contentLen = Number(res.headers.get('content-length') || 0);
-    if (contentLen > MAX_ATTACHMENT_BYTES) throw new Error('Remote attachment exceeds 50 MiB limit');
-
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.length > MAX_ATTACHMENT_BYTES) throw new Error('Downloaded attachment exceeds 50 MiB limit');
-
-    const plainBytes = await decryptAttachmentBytes(buf, attachment);
+    const plainBytes = await decryptAttachmentBytes(await readBounded(res, MAX_ATTACHMENT_BYTES), attachment);
     if (attachment.sha256OfEncrypted) {
       await this.storage.putBlob(`cache_${attachment.sha256OfEncrypted}`, {
         bytes: plainBytes,
@@ -270,6 +319,7 @@ export class AttachmentService {
   /**
    * GC repair check (matching upstream `repairAttachments`): sends HEAD and re-uploads
    * with fresh key/nonce if the remote host returned 404/410 and we still hold the local cache.
+   * Only for attachments the user added: in a shared note, URL and hash come from someone else.
    */
   async repairIfGarbageCollected(attachment, provider) {
     if (!attachment.url || !attachment.sha256OfEncrypted) return attachment;

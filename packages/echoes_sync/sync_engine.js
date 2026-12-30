@@ -12,6 +12,9 @@
  * - conflict: Remote update collided with an actively edited local draft
  */
 
+import { uuidV4 } from '../echoes_core/ids.js';
+import { normalizeSecureRelayUrl } from '../echoes_core/relay_url.js';
+
 export const SYNC_STATES = Object.freeze({
   LOCAL_ONLY: 'local_only',
   SAVED_LOCALLY: 'saved_locally',
@@ -26,6 +29,15 @@ export const SYNC_STATES = Object.freeze({
 export const MAX_QUEUE_ITEMS = 500;
 export const MAX_RETRY_ATTEMPTS = 8;
 export const PULL_PROGRESS_INTERVAL_MS = 750;
+
+/** Queue item type for a signed event that some relays have not accepted yet. */
+const DELIVERY = 'deliver';
+const MAX_DELIVERIES = 500;
+const DELIVERY_MAX_AGE_MS = 7 * 86_400_000;
+const DELIVERY_MAX_BACKOFF_MS = 6 * 3_600_000;
+
+const isDelivery = (item) => item.type === DELIVERY;
+const deliveryBackoffMs = (attempts) => Math.min(DELIVERY_MAX_BACKOFF_MS, 60_000 * 4 ** attempts);
 
 export function computeBackoffMs(attempts) {
   const capped = Math.min(Math.max(1, attempts), 8);
@@ -48,8 +60,12 @@ export class SyncEngine {
    * `pullRemote(relays, { onProgress })` may report merged records while it runs.
    * `onPullProgress()` is then called at most every `PULL_PROGRESS_INTERVAL_MS`, so apps
    * can show data early when a slow signer decrypts a long history.
+   *
+   * `processQueueItem` may return `publications`, a list of `RelayPool.publishEvent` results.
+   * The relays that failed get the same signed event later through `redeliver(event, relays)`,
+   * so one unreachable relay neither blocks an item nor asks the signer again.
    */
-  constructor({ storage, signerManager, logger, onStatusChange = null, onPullProgress = null, processQueueItem, pullRemote }) {
+  constructor({ storage, signerManager, logger, onStatusChange = null, onPullProgress = null, processQueueItem, pullRemote, redeliver = null }) {
     this.storage = storage;
     this.signerManager = signerManager;
     this.logger = logger;
@@ -57,6 +73,7 @@ export class SyncEngine {
     this.onPullProgress = onPullProgress;
     this.processQueueItem = processQueueItem;
     this.pullRemote = pullRemote;
+    this.redeliver = redeliver;
 
     this.inFlight = null;
     this.retryTimer = null;
@@ -82,7 +99,7 @@ export class SyncEngine {
   }
 
   async enqueue(item) {
-    const existing = await this.storage.getAllQueueItems();
+    const existing = (await this.storage.getAllQueueItems()).filter((x) => !isDelivery(x));
     if (existing.length >= MAX_QUEUE_ITEMS && !existing.some((x) => x.id === item.id)) {
       throw new Error(`Sync queue limit (${MAX_QUEUE_ITEMS}) exceeded`);
     }
@@ -98,6 +115,7 @@ export class SyncEngine {
         ? SYNC_STATES.AWAITING_PUBLISH
         : SYNC_STATES.AWAITING_SIGNER,
       createdAt: Date.now(),
+      revision: uuidV4(), // Tells an edit queued during a publish from the item being published
     };
     await this.storage.putQueueItem(entry.id, entry);
     await this.refreshPendingCount();
@@ -105,7 +123,7 @@ export class SyncEngine {
   }
 
   async refreshPendingCount() {
-    const items = await this.storage.getAllQueueItems();
+    const items = (await this.storage.getAllQueueItems()).filter((x) => !isDelivery(x));
     this.state.pendingCount = items.length;
     this._emit();
     return items.length;
@@ -130,6 +148,10 @@ export class SyncEngine {
       return { ok: false, skipped: 'no_signer', pulled: 0, pushed: 0, failed: 0 };
     }
 
+    if (!this._isSignerForThisAccount()) {
+      return { ok: false, skipped: 'account_mismatch', pulled: 0, pushed: 0, failed: 0 };
+    }
+
     this.state.running = true;
     this.state.phase = 'pulling';
     this.state.lastError = null;
@@ -152,12 +174,13 @@ export class SyncEngine {
       // 2. Drain persistent outgoing queue sequentially per record
       this.state.phase = 'pushing';
       this._emit();
-      const queue = (await this.storage.getAllQueueItems()).sort(
-        (a, b) => (a.updatedAtMs || 0) - (b.updatedAtMs || 0)
-      );
+      const queue = (await this.storage.getAllQueueItems())
+        .filter((x) => !isDelivery(x))
+        .sort((a, b) => (a.updatedAtMs || 0) - (b.updatedAtMs || 0));
       const now = Date.now();
 
       for (const item of queue) {
+        if (this.disposed || !this._isSignerForThisAccount()) break;
         if (!force && item.nextRetryAt && item.nextRetryAt > now) {
           earliestRetryMs = earliestRetryMs == null
             ? item.nextRetryAt - now
@@ -167,12 +190,15 @@ export class SyncEngine {
         try {
           const result = await this.processQueueItem(item, relays);
           if (result?.done) {
-            await this.storage.deleteQueueItem(item.id);
+            await this._replaceDeliveries(item.recordId, result.publications);
+            if (!(await this._isSuperseded(item))) await this.storage.deleteQueueItem(item.id);
             pushed++;
           } else {
             throw new Error(result?.error || 'Relay did not acknowledge event');
           }
         } catch (err) {
+          if (this.disposed || !this._isSignerForThisAccount()) break;
+          if (await this._isSuperseded(item)) continue;
           failed++;
           const attempts = (item.attempts || 0) + 1;
           const backoff = computeBackoffMs(attempts);
@@ -195,6 +221,11 @@ export class SyncEngine {
         }
       }
 
+      const nextDeliveryMs = await this._redeliverPending({ force, relays });
+
+      // Items queued while this cycle was running are still due
+      if ((await this.storage.getAllQueueItems()).some((x) => !x.nextRetryAt)) earliestRetryMs = 1;
+
       await this.refreshPendingCount();
       this.state.running = false;
       this.state.phase = failed > 0 ? 'error' : 'idle';
@@ -202,9 +233,8 @@ export class SyncEngine {
       this.state.lastError = failed > 0 ? `${failed} operation(s) awaiting retry` : null;
       this._emit();
 
-      if (earliestRetryMs != null && earliestRetryMs > 0) {
-        this._scheduleRetry(earliestRetryMs, relays);
-      }
+      const retryMs = Math.min(earliestRetryMs ?? Infinity, nextDeliveryMs ?? Infinity);
+      if (Number.isFinite(retryMs)) this._scheduleRetry(retryMs, relays);
 
       return { ok: failed === 0, pulled, pullDetails, pushed, failed };
     } catch (err) {
@@ -215,6 +245,94 @@ export class SyncEngine {
       this.logger?.error('sync', 'Sync cycle error', { error: err?.message });
       return { ok: false, pulled, pushed, failed: failed + 1, error: err?.message };
     }
+  }
+
+  /**
+   * While an account switch is in progress the signer may already belong to the next account:
+   * this account's data must then neither be published nor mixed with what is pulled.
+   */
+  _isSignerForThisAccount() {
+    return this.signerManager.getState().pubkeyHex === this.storage.pubkeyHex;
+  }
+
+  /** True if `item` was replaced in the queue, by a newer edit, since it was read. */
+  async _isSuperseded(item) {
+    const current = await this.storage.getQueueItem(item.id);
+    return Boolean(current) && current.revision !== item.revision;
+  }
+
+  /** Keeps what `publications` still has to reach; anything older for the record is obsolete. */
+  async _replaceDeliveries(recordId, publications = []) {
+    if (!this.redeliver) return;
+    const deliveries = (await this.storage.getAllQueueItems()).filter(isDelivery);
+    const obsolete = deliveries.filter((x) => x.recordId === recordId);
+    for (const { id } of obsolete) await this.storage.deleteQueueItem(id);
+    let count = deliveries.length - obsolete.length;
+    for (const { ok, event, failed } of publications) {
+      if (!ok || failed.length === 0) continue;
+      if (++count > MAX_DELIVERIES) {
+        this.logger?.warn('sync', 'Too many undelivered events; not retrying', { recordId });
+        return;
+      }
+      const id = `${DELIVERY}:${event.id}`;
+      await this.storage.putQueueItem(id, {
+        id,
+        type: DELIVERY,
+        recordId,
+        payload: { event, relays: failed.map((f) => f.url) }, // The content is NIP-44 encrypted
+        attempts: 0,
+        nextRetryAt: Date.now() + deliveryBackoffMs(0),
+        createdAt: Date.now(),
+      });
+    }
+  }
+
+  /** Sends due deliveries without the signer. Returns the time until the next one, or null. */
+  async _redeliverPending({ force, relays }) {
+    if (!this.redeliver) return null;
+    const configured = new Set(relays.map(normalizeSecureRelayUrl));
+    const items = await this.storage.getAllQueueItems();
+    const waiting = new Set(items.filter((x) => !isDelivery(x)).map((x) => x.recordId));
+    const unreachable = new Set(); // Wait for the timeout of a relay only once
+    let nextRetryAt = Infinity;
+
+    for (const item of items.filter(isDelivery)) {
+      if (this.disposed || !this._isSignerForThisAccount()) return null;
+      const missing = item.payload.relays.filter((url) => configured.has(url));
+      if (missing.length === 0 || Date.now() - item.createdAt > DELIVERY_MAX_AGE_MS) {
+        await this.storage.deleteQueueItem(item.id);
+        continue;
+      }
+      if (waiting.has(item.recordId)) continue; // A newer version replaces this one
+      if (!force && item.nextRetryAt > Date.now()) {
+        nextRetryAt = Math.min(nextRetryAt, item.nextRetryAt);
+        continue;
+      }
+      const targets = missing.filter((url) => !unreachable.has(url));
+      const failed = missing.filter((url) => unreachable.has(url));
+      if (targets.length > 0) {
+        const res = await this.redeliver(item.payload.event, targets);
+        for (const f of res.failed) {
+          failed.push(f.url);
+          if (f.unreachable) unreachable.add(f.url);
+        }
+      }
+      if (!(await this.storage.getQueueItem(item.id))) continue; // Settled by another tab
+      if (failed.length === 0) {
+        await this.storage.deleteQueueItem(item.id);
+        continue;
+      }
+      const attempts = item.attempts + 1;
+      const retryAt = Date.now() + deliveryBackoffMs(attempts);
+      nextRetryAt = Math.min(nextRetryAt, retryAt);
+      await this.storage.putQueueItem(item.id, {
+        ...item,
+        payload: { ...item.payload, relays: failed },
+        attempts,
+        nextRetryAt: retryAt,
+      });
+    }
+    return Number.isFinite(nextRetryAt) ? nextRetryAt - Date.now() : null;
   }
 
   async _pullWithProgress(relays) {
@@ -242,12 +360,13 @@ export class SyncEngine {
   }
 
   _scheduleRetry(delayMs, relays) {
+    if (this.disposed) return;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       this.runSync({ relays }).catch(() => {});
-    }, Math.max(1000, Math.min(delayMs, 60_000)));
+    }, Math.max(1000, delayMs));
     this.retryTimer.unref?.();
   }
 

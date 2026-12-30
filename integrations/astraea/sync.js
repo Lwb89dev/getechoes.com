@@ -13,8 +13,9 @@
 import { normalizeSecureRelayUrl } from '../../packages/echoes_core/relay_url.js';
 import {
   getDTag,
+  groupCandidatesByCoordinate,
   isAuthenticNostrEvent,
-  selectNewestPerCoordinate,
+  newestAuthenticEvents,
 } from '../../packages/echoes_nostr/event.js';
 import { PullIndex } from '../../packages/echoes_storage/pull_index.js';
 import {
@@ -70,10 +71,8 @@ export class CalendarSyncService {
       content: ciphertext,
     };
     const signed = await this.signerManager.signEvent(unsigned);
-    const pubRes = await this.relayPool.publishEvent(relays, signed, { mode: 'all' });
-    if (!pubRes.ok) {
-      return { done: false, error: `Only ${pubRes.accepted.length}/${pubRes.total} relays acknowledged event` };
-    }
+    const pubRes = await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+    if (!pubRes.ok) return { done: false, error: 'No relay accepted the event' };
 
     // If this was a deletion tombstone and we had a previous event ID, send NIP-09 `['e', prevId]`
     if (ev.deleted && previousEventId && previousEventId !== signed.id) {
@@ -106,7 +105,7 @@ export class CalendarSyncService {
       await this._sendPendingInvites(ev, relays, pubkey);
     }
 
-    return { done: true, eventId: signed.id };
+    return { done: true, eventId: signed.id, publications: [pubRes] };
   }
 
   async _sendPendingInvites(ev, relays, authorPubkey) {
@@ -220,24 +219,20 @@ export class CalendarSyncService {
             NIP52_TIME_EVENT_KIND,
           ],
         },
-        { timeoutMs: 12_000, maxEvents: 5000 }
+        { timeoutMs: 12_000, maxEvents: 10_000 }
       ),
       this.relayPool.fetchAllEvents(
         relays,
         { authors: [pubkey], kinds: [CALENDAR_DELETION_KIND] },
-        { timeoutMs: 12_000, maxEvents: 5000 }
+        { timeoutMs: 12_000, maxEvents: 10_000 }
       ),
     ]);
     const compatResults = [formstrRes, deletionRes];
 
-    const seenIds = new Set();
-    const rawNative = [];
-    for (const ev of [nativeRes, ...compatResults].flatMap((r) => r.events)) {
-      if (!seenIds.has(ev.id)) {
-        seenIds.add(ev.id);
-        rawNative.push(ev);
-      }
-    }
+    const compatEvents = Object.values(formstrRes.eventsByRelay);
+    const onRejected = () => {
+      authErrors++;
+    };
 
     const eoseRelays = new Set([nativeRes, ...compatResults].flatMap((r) => r.eoseRelays));
     const closedRelays = new Set(nativeRes.closedRelays);
@@ -270,8 +265,7 @@ export class CalendarSyncService {
     // Collect NIP-09 kind: 5 deletions (for Formstr lists & events)
     const deletedEventIds = new Map();
     const deletedCoords = new Map();
-    for (const ev of rawNative) {
-      if (ev.kind !== CALENDAR_DELETION_KIND) continue;
+    for (const ev of deletionRes.events) {
       if (!(await isAuthenticNostrEvent(ev, { expectedPubkey: pubkey, expectedKind: CALENDAR_DELETION_KIND }))) continue;
       for (const t of ev.tags || []) {
         if (t[0] === 'e' && t[1]) {
@@ -291,22 +285,22 @@ export class CalendarSyncService {
     };
 
     // 1. Native kind: 30078 with `d: epochs:<id>`
-    const nativeCoords = selectNewestPerCoordinate(
-      rawNative.filter((e) => e.kind === CALENDAR_EVENT_KIND),
-      { dPrefix: CALENDAR_DTAG_PREFIX, maxCoordinates: MAX_NATIVE_EVENTS }
-    );
+    const nativeCoords = groupCandidatesByCoordinate(Object.values(nativeRes.eventsByRelay), {
+      dPrefix: CALENDAR_DTAG_PREFIX,
+      maxCoordinates: MAX_NATIVE_EVENTS * 2,
+    });
     const pullIndex = await PullIndex.load(this.storage, PULL_INDEX_KEY);
+    const nativeEvents = newestAuthenticEvents(
+      nativeCoords,
+      { expectedPubkey: pubkey, expectedKind: CALENDAR_EVENT_KIND, maxContentChars: 200_000 },
+      { findKnown: (ev) => pullIndex.findUnchanged(getDTag(ev), ev.id), onRejected }
+    );
 
-    for (const ev of nativeCoords.values()) {
-      const unchanged = await pullIndex.findUnchanged(getDTag(ev), ev.id);
+    for await (const { ev, known: unchanged } of nativeEvents) {
       if (unchanged) {
         unchangedCount++;
         if (unchanged.deleted) tombstoneCount++;
         else activeCount++;
-        continue;
-      }
-      if (!(await isAuthenticNostrEvent(ev, { expectedPubkey: pubkey, expectedKind: CALENDAR_EVENT_KIND, maxContentChars: 200_000 }))) {
-        authErrors++;
         continue;
       }
       const rawDTag = getDTag(ev);
@@ -338,7 +332,8 @@ export class CalendarSyncService {
         parsed.syncOwnerPubkey = pubkey;
 
         const existing = await this.storage.getRecord(parsed.id);
-        if (!existing || parsed.updatedAt > existing.updatedAt) {
+        const foreign = existing?.syncOwnerPubkey && existing.syncOwnerPubkey !== pubkey;
+        if (!existing || foreign || parsed.updatedAt > existing.updatedAt) {
           await this.storage.putRecord(parsed.id, parsed);
           mergedCount++;
           onProgress?.({ mergedCount });
@@ -357,15 +352,10 @@ export class CalendarSyncService {
     await pullIndex.save();
 
     // 2. Read-only NIP-52 events (31922 / 31923)
-    const nip52Coords = selectNewestPerCoordinate(
-      rawNative.filter((e) => e.kind === NIP52_DATE_EVENT_KIND || e.kind === NIP52_TIME_EVENT_KIND),
-      { maxCoordinates: 512 }
-    );
-    for (const ev of nip52Coords.values()) {
-      if (!(await isAuthenticNostrEvent(ev, { expectedPubkey: pubkey }))) {
-        authErrors++;
-        continue;
-      }
+    const nip52Coords = groupCandidatesByCoordinate(compatEvents, {
+      kinds: [NIP52_DATE_EVENT_KIND, NIP52_TIME_EVENT_KIND],
+    });
+    for await (const { ev } of newestAuthenticEvents(nip52Coords, { expectedPubkey: pubkey }, { onRejected })) {
       const d = getDTag(ev);
       if (isDeletedByNip09(ev, `${ev.kind}:${pubkey}:${d}`)) continue;
       const parsed = decodeNip52Event(ev);
@@ -381,24 +371,22 @@ export class CalendarSyncService {
     }
 
     // 3. Formstr private calendar lists (kind: 32123) + already-fetched & referenced kind: 32678 events
-    const formstrLists = selectNewestPerCoordinate(
-      rawNative.filter((e) => e.kind === FORMSTR_CALENDAR_LIST_KIND),
-      { maxCoordinates: 32 }
-    );
-    const formstrRawByCoord = new Map();
-    for (const fev of rawNative.filter((e) => e.kind === FORMSTR_PRIVATE_EVENT_KIND)) {
-      const d = getDTag(fev);
-      if (!d) continue;
-      const coord = `${fev.kind}:${fev.pubkey.toLowerCase()}:${d}`;
-      const prev = formstrRawByCoord.get(coord);
-      if (!prev || fev.created_at > prev.created_at) formstrRawByCoord.set(coord, fev);
-    }
+    const formstrLists = groupCandidatesByCoordinate(compatEvents, {
+      kinds: [FORMSTR_CALENDAR_LIST_KIND],
+      maxCoordinates: 32,
+    });
+    const groupPrivateEvents = (eventsPerRelay) =>
+      groupCandidatesByCoordinate(eventsPerRelay, {
+        kinds: [FORMSTR_PRIVATE_EVENT_KIND],
+        maxCoordinates: Infinity, // Bounded by the fetches
+      });
+    const privateEvents = groupPrivateEvents(compatEvents);
 
     const refByCoord = new Map(); // coord -> { ref, calendarId, calendarColor }
     const missingRefs = [];
     const formstrHintRelays = new Set(relays);
-    for (const listEv of formstrLists.values()) {
-      if (!(await isAuthenticNostrEvent(listEv, { expectedPubkey: pubkey, expectedKind: FORMSTR_CALENDAR_LIST_KIND }))) continue;
+    const listOptions = { expectedPubkey: pubkey, expectedKind: FORMSTR_CALENDAR_LIST_KIND };
+    for await (const { ev: listEv } of newestAuthenticEvents(formstrLists, listOptions, { onRejected })) {
       const listD = getDTag(listEv);
       if (isDeletedByNip09(listEv, `${FORMSTR_CALENDAR_LIST_KIND}:${pubkey}:${listD}`)) continue;
       try {
@@ -413,7 +401,7 @@ export class CalendarSyncService {
           if (ref.kind === FORMSTR_PRIVATE_EVENT_KIND && ref.viewKey) {
             const coord = `${ref.kind}:${ref.authorPubkey}:${ref.eventDTag}`;
             refByCoord.set(coord, { ref, calendarId: list.id, calendarColor: list.color });
-            if (!formstrRawByCoord.has(coord)) missingRefs.push(ref);
+            if (!privateEvents.has(coord)) missingRefs.push(ref);
           }
         }
       } catch { /* ignore */ }
@@ -425,7 +413,6 @@ export class CalendarSyncService {
       for (let i = 0; i < missingRefs.length; i += FORMSTR_REFS_PER_QUERY) {
         chunks.push(missingRefs.slice(i, i + FORMSTR_REFS_PER_QUERY));
       }
-      const extraFormstr = [];
       // A few chunks at a time: relays limit concurrent subscriptions per connection
       for (let i = 0; i < chunks.length; i += FORMSTR_PARALLEL_QUERIES) {
         const results = await Promise.all(
@@ -437,25 +424,27 @@ export class CalendarSyncService {
                 authors: [...new Set(refs.map((ref) => ref.authorPubkey))],
                 '#d': [...new Set(refs.map((ref) => ref.eventDTag))],
               },
-              { timeoutMs: 8000, deadlineMs: 20_000, maxEvents: 1000 }
+              { timeoutMs: 8000, deadlineMs: 20_000, maxEvents: 2000 }
             )
           )
         );
-        for (const res of results) extraFormstr.push(...res.events);
-      }
-      for (const fev of extraFormstr) {
-        const d = getDTag(fev);
-        if (!d) continue;
-        const coord = `${fev.kind}:${fev.pubkey.toLowerCase()}:${d}`;
-        const prev = formstrRawByCoord.get(coord);
-        if (!prev || fev.created_at > prev.created_at) formstrRawByCoord.set(coord, fev);
+        for (const res of results) {
+          for (const [coord, group] of groupPrivateEvents(Object.values(res.eventsByRelay))) {
+            if (!privateEvents.has(coord)) privateEvents.set(coord, group);
+          }
+        }
       }
     }
 
     for (const [coord, { ref, calendarId, calendarColor }] of refByCoord.entries()) {
-      const fev = formstrRawByCoord.get(coord);
-      if (!fev) continue;
-      if (!(await isAuthenticNostrEvent(fev, { expectedPubkey: ref.authorPubkey, expectedKind: FORMSTR_PRIVATE_EVENT_KIND }))) continue;
+      if (!privateEvents.has(coord)) continue;
+      const { value } = await newestAuthenticEvents(
+        new Map([[coord, privateEvents.get(coord)]]),
+        { expectedPubkey: ref.authorPubkey, expectedKind: FORMSTR_PRIVATE_EVENT_KIND },
+        { onRejected }
+      ).next();
+      if (!value) continue;
+      const fev = value.ev;
       if (isDeletedByNip09(fev, coord)) continue;
       try {
         const parsed = await decryptFormstrPrivateEvent(fev, ref.viewKey, 'UTC', calendarColor);
@@ -465,6 +454,8 @@ export class CalendarSyncService {
         formstrCount++;
         activeCount++;
         const existing = await this.storage.getRecord(parsed.id);
+        // The author picks the id inside the event: it must not replace someone else's record
+        if (existing && (existing.syncOwnerPubkey || pubkey) !== fev.pubkey) continue;
         if (!existing || (!existing.deleted && parsed.updatedAt > existing.updatedAt)) {
           await this.storage.putRecord(parsed.id, parsed);
           mergedCount++;

@@ -30,7 +30,7 @@ jobs:
       - name: Build independent production apps + checksums + SBOM
         env:
           ECHOES_ENV: production
-          ECHOES_ROOT_DOMAIN: getechoes.com
+          ECHOES_ROOT_DOMAIN: getechoes.one
         run: node scripts/build-all
 
       - name: Verify release SHA-256 checksums

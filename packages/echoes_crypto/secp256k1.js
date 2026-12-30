@@ -1,6 +1,9 @@
 /**
- * Zero-dependency audited secp256k1, BIP-340 Schnorr, ECDH, SHA-256, HMAC-SHA256,
+ * Zero-dependency secp256k1, BIP-340 Schnorr, ECDH, SHA-256, HMAC-SHA256,
  * and Bech32 implementation using BigInt + WebCrypto SubtleCrypto.
+ *
+ * Not independently audited, and BigInt arithmetic is not constant-time. It only ever
+ * handles ephemeral NIP-46 client keys and Formstr view keys, never an account key.
  */
 
 import { bytesToHex, hexToBytes, randomBytes } from '../echoes_core/ids.js';

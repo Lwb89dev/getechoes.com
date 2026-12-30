@@ -174,7 +174,7 @@ export function createNote(fields = {}, previous = null) {
 
 export function bodyWithoutAttachmentTokens(body) {
   return String(body || '')
-    .replace(/!\[[^\]]*\]\(attachment:\/\/[^)]+\)/g, '')
+    .replace(/!\[[^\]]{0,300}\]\(attachment:\/\/[^)]{1,300}\)/g, '')
     .trim();
 }
 
@@ -185,7 +185,7 @@ export function plainNoteExcerpt(note, maxLen = 160) {
     return [...open, ...done].slice(0, 4).join('\n');
   }
   const clean = bodyWithoutAttachmentTokens(note.body)
-    .replace(/\[\[([^|\]]+)(?:\|[^\]]+)?\]\]/g, '$1')
+    .replace(/\[\[([^|\]]{1,300})(?:\|[^\]]{1,300})?\]\]/g, '$1')
     .replace(/\+\+([^+]+)\+\+/g, '$1')
     .replace(/[#*_~`>]/g, '')
     .replace(/\s+/g, ' ')
@@ -211,7 +211,7 @@ export function resolveNoteLinks(note, allNotes) {
   const seenOut = new Set();
   const text = String(note.body || '');
 
-  const wikiRe = /\[\[([^|\]]+)(?:\|([^\]]+))?\]\]/g;
+  const wikiRe = /\[\[([^|\]]{1,300})(?:\|([^\]]{1,300}))?\]\]/g;
   let m;
   while ((m = wikiRe.exec(text)) !== null) {
     const label = m[1].trim();
@@ -227,7 +227,7 @@ export function resolveNoteLinks(note, allNotes) {
     }
   }
 
-  const mdRe = /\[([^\]]+)\]\(echoes:([^)]+)\)/g;
+  const mdRe = /\[([^\]]{1,1000})\]\(echoes:([^)]{1,300})\)/g;
   while ((m = mdRe.exec(text)) !== null) {
     const target = byId.get(m[2].trim());
     if (target && target.id !== note.id && !seenOut.has(target.id)) {

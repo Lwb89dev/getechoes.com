@@ -38,22 +38,22 @@
 	file_server
 }
 
-{$ECHOES_ROOT_DOMAIN:getechoes.com} {
+{$ECHOES_ROOT_DOMAIN:getechoes.one} {
 	root * /srv/www/echoes/portal/current
 	import echoes_static_app
 }
 
-calendar.{$ECHOES_ROOT_DOMAIN:getechoes.com} {
+calendar.{$ECHOES_ROOT_DOMAIN:getechoes.one} {
 	root * /srv/www/echoes/calendar/current
 	import echoes_static_app
 }
 
-tasks.{$ECHOES_ROOT_DOMAIN:getechoes.com} {
+tasks.{$ECHOES_ROOT_DOMAIN:getechoes.one} {
 	root * /srv/www/echoes/tasks/current
 	import echoes_static_app
 }
 
-notes.{$ECHOES_ROOT_DOMAIN:getechoes.com} {
+notes.{$ECHOES_ROOT_DOMAIN:getechoes.one} {
 	root * /srv/www/echoes/notes/current
 	import echoes_static_app
 }

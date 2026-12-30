@@ -13,7 +13,7 @@ import {
   nip44Encrypt,
   nip44Decrypt,
 } from '../../packages/echoes_crypto/index.js';
-import { eventFromJson, VALID_RECURRENCES } from './model.js';
+import { MAX_DATE_MS, eventFromJson, VALID_RECURRENCES } from './model.js';
 import { cssHexToArgb } from '../../packages/echoes_design/colors.js';
 
 export const FORMSTR_CALENDAR_LIST_KIND = 32123;
@@ -221,7 +221,8 @@ export function decodeNip52Event(nostrEvent, fallbackTz = 'UTC') {
     startMs = Number(rawStart) * 1000;
     endMs = rawEnd ? Number(rawEnd) * 1000 : startMs + 3_600_000;
   }
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  // Written so that NaN is rejected too
+  if (!(Math.abs(startMs) <= MAX_DATE_MS && Math.abs(endMs) <= MAX_DATE_MS)) return null;
 
   const rrule = getTagValues(nostrEvent, 'l').find((v) => v.includes('FREQ='));
   const freqMatch = rrule?.match(/FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY)/i);

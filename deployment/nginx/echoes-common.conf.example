@@ -1,8 +1,6 @@
 # Shared Nginx snippet: /etc/nginx/snippets/echoes-common.conf
-types {
-    application/wasm               wasm;
-    application/manifest+json      webmanifest;
-}
+# Do not add a `types` block here: it would replace the inherited /etc/nginx/mime.types, and with
+# `nosniff` browsers then refuse every script and stylesheet.
 
 gzip on;
 gzip_vary on;
@@ -19,6 +17,10 @@ location = /healthz {
     access_log off;
     default_type text/plain;
     return 200 "ok\n";
+}
+
+location = /manifest.webmanifest {
+    default_type application/manifest+json;
 }
 
 location / {

@@ -4,22 +4,22 @@ Echoes Web is deployed as **four independent static sites** with zero permanent 
 
 ## 1. Domain & DNS Configuration
 
-Production root domain is **`getechoes.com`** (optional staging: `echoes.lwb.one`):
+Production root domain is **`getechoes.one`** (optional staging: `echoes.lwb.one`):
 
 | Record Type | Name | Target | Purpose |
 |---|---|---|---|
-| `A` / `AAAA` | `getechoes.com` | `<VPS_IPv4>` / `<VPS_IPv6>` | Echoes Portal & Dashboard (`https://getechoes.com`) |
-| `CNAME` (or `A`/`AAAA`) | `calendar.getechoes.com` | `getechoes.com` | Echoes Calendar PWA (`https://calendar.getechoes.com`) |
-| `CNAME` (or `A`/`AAAA`) | `tasks.getechoes.com` | `getechoes.com` | Echoes Tasks PWA (`https://tasks.getechoes.com`) |
-| `CNAME` (or `A`/`AAAA`) | `notes.getechoes.com` | `getechoes.com` | Echoes Notes PWA (`https://notes.getechoes.com`) |
+| `A` / `AAAA` | `getechoes.one` | `<VPS_IPv4>` / `<VPS_IPv6>` | Echoes Portal & Dashboard (`https://getechoes.one`) |
+| `CNAME` (or `A`/`AAAA`) | `calendar.getechoes.one` | `getechoes.one` | Echoes Calendar PWA (`https://calendar.getechoes.one`) |
+| `CNAME` (or `A`/`AAAA`) | `tasks.getechoes.one` | `getechoes.one` | Echoes Tasks PWA (`https://tasks.getechoes.one`) |
+| `CNAME` (or `A`/`AAAA`) | `notes.getechoes.one` | `getechoes.one` | Echoes Notes PWA (`https://notes.getechoes.one`) |
 
 ## 2. Build Configurable Static Artifacts
 
 Never hardcode production domains into source files. Pass `ECHOES_ROOT_DOMAIN` at build time:
 
 ```bash
-# Production build for getechoes.com
-ECHOES_ENV=production ECHOES_ROOT_DOMAIN=getechoes.com ./scripts/build-all
+# Production build for getechoes.one
+ECHOES_ENV=production ECHOES_ROOT_DOMAIN=getechoes.one ./scripts/build-all
 
 # Optional staging build
 ECHOES_ENV=staging ECHOES_ROOT_DOMAIN=echoes.lwb.one ./scripts/build-all

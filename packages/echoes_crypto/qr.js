@@ -193,9 +193,12 @@ export function generateQrMatrix(text) {
 
   // Alignment patterns
   const alignPos = VERSION_SPEC_L[version][3];
+  const last = alignPos[alignPos.length - 1];
   for (const r of alignPos) {
     for (const c of alignPos) {
-      if (isFunc[r][c]) continue;
+      // Only the three finder corners are left out. From version 7 on, some patterns lie on
+      // the timing lines and must still be drawn, or no reader can decode the code.
+      if ((r === 6 && (c === 6 || c === last)) || (r === last && c === 6)) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dist = Math.max(Math.abs(dr), Math.abs(dc));

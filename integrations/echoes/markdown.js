@@ -34,8 +34,10 @@ function tryRewriteOsmToRoadstr(url, label) {
   return url;
 }
 
+// Notes can come from other people. Bounded repeats and no nested quantifiers keep matching
+// time linear, so that a crafted body cannot freeze the tab.
 const INLINE_TOKEN_RE =
-  /(!\[[^\]]*\]\(attachment:\/\/[^)]+\)|\[\[[^\]]+\]\]|\[[^\]]+\]\((?:[^()\s]+|\([^()]*\))+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\+\+[^+]+\+\+|\*[^*]+\*)/g;
+  /(!\[[^\]]{0,300}\]\(attachment:\/\/[^)]{1,300}\)|\[\[[^\]]{1,300}\]\]|\[[^\]]{1,1000}\]\((?:[^()\s]|\([^()]{0,300}\)){1,2048}\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\+\+[^+]+\+\+|\*[^*]+\*)/g;
 
 function renderInlineNodes(text, { onWikilinkClick, onRenderAttachment }) {
   const nodes = [];
@@ -75,7 +77,7 @@ function renderInlineNodes(text, { onWikilinkClick, onRenderAttachment }) {
         )
       );
     } else if (tok.startsWith('[')) {
-      const m = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      const m = tok.match(/^\[([^\]]+)\]\((.+)\)$/s);
       if (m) {
         const label = m[1];
         const rawHref = m[2].trim();

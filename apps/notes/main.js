@@ -49,6 +49,11 @@ import {
 const APP_ID = 'notes';
 const APP_NAME = 'Echoes Notes';
 
+/** Settings that belong to one account and must not carry over to the next one. */
+function defaultAccountSettings() {
+  return { relays: [...DEFAULT_NOTES_RELAYS], autoSyncOnSave: true, uploadProvider: BUILT_IN_UPLOAD_PROVIDERS[0] };
+}
+
 class NotesApp {
   constructor() {
     this.logger = new DiagnosticsLogger(APP_ID);
@@ -89,11 +94,9 @@ class NotesApp {
       noteOrder: [],
       profile: null,
       settings: {
+        ...defaultAccountSettings(),
         theme: 'dark',
         locale: 'system',
-        relays: [...DEFAULT_NOTES_RELAYS],
-        autoSyncOnSave: true,
-        uploadProvider: BUILT_IN_UPLOAD_PROVIDERS[0],
         profileClientId: DEFAULT_PROFILE_CLIENT_ID,
         customProfileTemplate: '',
       },
@@ -205,14 +208,27 @@ class NotesApp {
 
   async openAccountWorkspace(pubkeyHex) {
     if (this.syncEngine) this.syncEngine.dispose();
+    const previousPubkey = this.storage?.pubkeyHex;
     if (this.storage) await this.storage.close();
 
     this.storage = await new AccountStorage(APP_ID, pubkeyHex).open();
+    // Relays chosen before the first sign-in are kept
+    if (previousPubkey && previousPubkey !== this.storage.pubkeyHex) {
+      Object.assign(this.state.settings, defaultAccountSettings());
+      this.state.notes = [];
+      this.state.activeNoteId = null;
+      this.state.dirtyDraft = false;
+      this.state.pendingConflict = null;
+      this.state.searchQuery = '';
+    }
     this.storage.onTabEvent((msg) => {
       if (msg.type === 'record_updated' || msg.type === 'record_deleted') {
         if (!this.state.dirtyDraft) this.reloadNotes().catch(() => {});
-      } else if (msg.type === 'locked') {
-        this.render();
+      } else if (msg.type === 'locked' || msg.type === 'encryption_changed') {
+        this.reloadNotes().catch(() => {});
+      } else if (msg.type === 'data_wiped') {
+        this.state.dirtyDraft = false;
+        window.location.reload();
       }
     });
 
@@ -256,6 +272,11 @@ class NotesApp {
         if (item.type === 'delete') {
           return this.syncService.deleteRemoteNote(item.payload, relays);
         }
+        if (item.type === 'revoke') {
+          const current = await this.storage.getRecord(item.recordId);
+          if (current?.sharedWith?.includes(item.payload.recipientHex)) return { done: true }; // Shared again since
+          return this.syncService.revokeShare(item.recordId, item.payload.recipientHex, relays);
+        }
         const rec = await this.storage.getRecord(item.recordId);
         if (!rec) return { done: true };
         const res = await this.syncService.publishNote(rec, relays, {
@@ -274,8 +295,10 @@ class NotesApp {
   }
 
   async discoverUserRelaysAndSync(pubkeyHex, userInitiated = false) {
+    const { storage } = this;
     try {
       const nip65 = await fetchNip65Relays(this.relayPool, pubkeyHex, this.state.settings.relays);
+      if (this.storage !== storage) return; // The account was switched meanwhile
       if (nip65.length > 0) {
         this.state.settings.relays = sanitizeRelayList([...this.state.settings.relays, ...nip65], 12);
         await this.storage.setKv('settings', this.state.settings);
@@ -286,9 +309,10 @@ class NotesApp {
   }
 
   async refreshProfile(pubkeyHex) {
+    const { storage } = this;
     try {
       const profile = await fetchProfile(this.relayPool, pubkeyHex, this.state.settings.relays);
-      if (profile) {
+      if (profile && this.storage === storage) {
         this.state.profile = profile;
         await this.storage.setKv('profile', profile);
         this.updateChromeState();
@@ -432,7 +456,13 @@ class NotesApp {
         type: 'delete',
         recordId: note.id,
         updatedAtMs: Date.now(),
-        payload: note,
+        // The queue is not covered by local encryption, so it must not hold note content
+        payload: {
+          id: note.id,
+          nostrEventId: note.nostrEventId,
+          ownerPubkey: note.ownerPubkey,
+          sharedWith: note.sharedWith,
+        },
       });
       this.syncNow(false).catch(() => {});
     }
@@ -836,10 +866,11 @@ class NotesApp {
           onRenderAttachment: ({ alt, attachmentId, size }) => {
             const att = (draft.attachments || []).find((a) => a.id === attachmentId);
             if (!att) return el('span', { class: 'chip' }, `[Attachment ${attachmentId.slice(0, 8)}]`);
-            const holder = el('div', { style: { margin: '8px 0' } }, el('span', { class: 'chip' }, `Decrypting ${att.type}…`));
-            this.attachmentService
-              .loadDecryptedBytes(att)
-              .then((bytes) => {
+            const holder = el('div', { style: { margin: '8px 0' } });
+            const load = () => {
+              clearNode(holder);
+              holder.appendChild(el('span', { class: 'chip' }, `Decrypting ${att.type}…`));
+              return this.attachmentService.loadDecryptedBytes(att).then((bytes) => {
                 clearNode(holder);
                 const blob = new Blob([bytes], { type: att.mimeType });
                 const objUrl = URL.createObjectURL(blob);
@@ -850,11 +881,29 @@ class NotesApp {
                 } else {
                   holder.appendChild(el('audio', { src: objUrl, controls: true, style: { width: '100%' } }));
                 }
-              })
-              .catch((err) => {
-                clearNode(holder);
-                holder.appendChild(el('span', { class: 'chip', style: { color: 'var(--semantic-error)' } }, `Attachment error: ${err?.message}`));
               });
+            };
+            const showError = (err) => {
+              clearNode(holder);
+              holder.appendChild(el('span', { class: 'chip', style: { color: 'var(--semantic-error)' } }, `Attachment error: ${err?.message}`));
+            };
+            this.attachmentService
+              .hostNeedingConsent(att, this.state.settings.uploadProvider)
+              .then((host) => {
+                if (!host) return load();
+                holder.appendChild(
+                  el('button', {
+                    type: 'button',
+                    class: 'btn btn-tonal',
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      load().catch(showError);
+                    },
+                  }, `Load ${att.type} from ${host}`)
+                );
+                return null;
+              })
+              .catch(showError);
             return holder;
           },
         })
@@ -1087,10 +1136,23 @@ class NotesApp {
               onClick: async () => {
                 note.sharedWith = note.sharedWith.filter((x) => x !== pk);
                 note.updatedAt = new Date().toISOString();
+                await this.storage.putRecord(note.id, note);
+                // Queued, so that a revocation no relay accepted yet is retried
+                const queued = await this.syncEngine.enqueue({
+                  id: `revoke_${note.id}_${pk}`,
+                  type: 'revoke',
+                  recordId: note.id,
+                  updatedAtMs: Date.parse(note.updatedAt),
+                  payload: { recipientHex: pk },
+                });
                 await this.persistNote(note, { explicitSync: true });
-                await this.syncService.revokeShare(note.id, pk, this.state.settings.relays);
                 renderList();
-                this.toast.show('Share revoked.', { tone: 'info' });
+                await this.syncNow(false);
+                const pending = await this.storage.getQueueItem(queued.id);
+                this.toast.show(
+                  pending ? 'Revocation saved. It will be sent as soon as a relay accepts it.' : 'Share revoked.',
+                  { tone: pending ? 'warn' : 'info' }
+                );
               },
             }, 'Revoke')
           )
@@ -1180,9 +1242,16 @@ class NotesApp {
         this.toast.show('Signer disconnected. Local notes preserved.', { tone: 'info' });
       },
       onDeleteLocalData: async () => {
-        await this.storage.deleteAllLocalData();
-        await this.openAccountWorkspace(this.signerManager.getState().pubkeyHex);
-        this.toast.show('Local notes deleted from this browser.', { tone: 'warn' });
+        // Also forget the session: it could decrypt and download everything again
+        await this.signerManager.disconnect();
+        await this.sessionStore.clearSession();
+        const error = await this.storage.deleteAllLocalData().then(() => null, (err) => err);
+        await this.openAccountWorkspace(null);
+        if (error) {
+          this.toast.show(`Signed out, but the local data is not deleted yet. ${error.message}.`, { tone: 'error' });
+          return;
+        }
+        this.toast.show('Local notes deleted from this browser. You are signed out.', { tone: 'warn' });
       },
     });
   }

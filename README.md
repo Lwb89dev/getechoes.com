@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/languages-27-FF4F78" alt="27 languages">
 </p>
 
-This repository holds the source of **getechoes.com**: a home page with a personal dashboard, and three web apps that match the Echoes apps for Android. You sign in with your Nostr identity. There is no Echoes account and no Echoes server holding your data: the apps encrypt your events, tasks and notes in the browser and store them on the Nostr relays you choose.
+This repository holds the source of **getechoes.one**: a home page with a personal dashboard, and three web apps that match the Echoes apps for Android. You sign in with your Nostr identity. There is no Echoes account and no Echoes server holding your data: the apps encrypt your events, tasks and notes in the browser and store them on the Nostr relays you choose.
 
 > **Status:** version 0.1.0, before the first public release. The code has automated tests but has not had an independent security audit.
 
@@ -62,7 +62,7 @@ Each app is a separate PWA, so you can install only the ones you want.
 
 - **Your private key stays in your signer.** Sign in with a browser extension (NIP-07) or a remote signer such as Amber (NIP-46). Echoes never asks for an `nsec`, and has no way to enter one.
 - **Relays see only ciphertext.** Events, tasks and notes are encrypted with NIP-44 v2 before they leave the browser. Relays can still see your public key, when you publish, how large each record is, and whom you share with.
-- **It works offline.** Data is kept in IndexedDB, separately for each app and account. You can add a passphrase to encrypt the local copy too.
+- **It works offline.** Data is kept in IndexedDB, separately for each app and account. In Calendar, Tasks and Notes you can add a passphrase that encrypts the local copy of your records and attachments. Settings, and the dashboard cache of the home page, are not covered.
 - **No third-party code at runtime.** The apps are plain JavaScript modules with no runtime dependencies, served under a strict Content Security Policy.
 
 See the [security review](docs/security-review.md) and [known limitations](docs/known-limitations.md) for the details, and [SECURITY.md](SECURITY.md) to report a vulnerability.

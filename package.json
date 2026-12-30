@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "homepage": "https://getechoes.com",
+  "homepage": "https://getechoes.one",
   "license": "GPL-3.0-only",
-  "description": "Decentralized, privacy-first, offline-capable Echoes productivity suite for the web (getechoes.com: Portal, Calendar, Tasks, Notes) on Nostr.",
+  "description": "Decentralized, privacy-first, offline-capable Echoes productivity suite for the web (getechoes.one: Portal, Calendar, Tasks, Notes) on Nostr.",
   "engines": {
     "node": ">=22.0.0"
   },

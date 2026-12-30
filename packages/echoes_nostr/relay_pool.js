@@ -22,6 +22,17 @@ export const DEFAULT_MAX_PAGES = 40;
 export const DEFAULT_MAX_RAW_EVENTS_PER_RELAY = 20_000;
 export const DEFAULT_PAGINATION_DEADLINE_MS = 45_000;
 
+function isSameEvent(a, b) {
+  return (
+    a.sig === b.sig &&
+    a.pubkey === b.pubkey &&
+    a.kind === b.kind &&
+    a.created_at === b.created_at &&
+    a.content === b.content &&
+    JSON.stringify(a.tags) === JSON.stringify(b.tags)
+  );
+}
+
 class RelayConnection {
   constructor(url, { WebSocketImpl = globalThis.WebSocket, onHealthChange = null } = {}) {
     this.url = url;
@@ -345,8 +356,9 @@ export class RelayPool {
 
   /**
    * Publishes a signed event to explicit `relays`.
-   * - `mode: 'all'` (Astraea / Kairos native): succeeds only if EVERY relay returns OK=true.
-   * - `mode: 'any'` (Echoes Notes / Formstr): succeeds if at least one relay returns OK=true.
+   * - `mode: 'all'`: succeeds only if EVERY relay returns OK=true.
+   * - `mode: 'any'` (default): succeeds if at least one relay returns OK=true. `SyncEngine` can
+   *   send the event to the relays in `failed` later; `unreachable` marks those without an answer.
    */
   async publishEvent(relays, event, { mode = 'any', timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS } = {}) {
     const targets = [...new Set(relays.map(normalizeSecureRelayUrl).filter(Boolean))];
@@ -360,7 +372,7 @@ export class RelayPool {
           const res = await conn.publish(event, timeoutMs);
           return res;
         } catch (err) {
-          return { url, accepted: false, reason: err?.message || 'publish failed' };
+          return { url, accepted: false, reason: err?.message || 'publish failed', unreachable: true };
         }
       })
     );
@@ -371,6 +383,7 @@ export class RelayPool {
     const ok = mode === 'all' ? accepted.length === targets.length : accepted.length > 0;
     return {
       ok,
+      event,
       eventId: event.id,
       accepted,
       total: targets.length,
@@ -503,6 +516,9 @@ export class RelayPool {
    * events one REQ returns without signalling the truncation.
    *
    * - `keep(event)` selects which events are buffered; the rest only move the cursor.
+   * - `eventsByRelay` lists what each relay sent. Signatures are not verified here, so copies
+   *   that differ under one id are all kept: a relay cannot hide an event by forging its id.
+   * - One relay may fill at most half of `maxEvents` / `maxAggregateChars` when several are asked.
    * - A relay that answers its first page but fails later is listed in
    *   `incompleteRelays`; events already received from it are still returned.
    * - `truncated` is true when a local safety bound stopped the fetch early.
@@ -523,8 +539,10 @@ export class RelayPool {
     const targets = [...new Set(relays.map(normalizeSecureRelayUrl).filter(Boolean))];
     const deadline = Date.now() + deadlineMs;
     const events = [];
-    const keptIds = new Set();
+    const keptById = new Map(); // id -> differing copies
+    const eventsByRelay = {};
     const rawIds = new Set();
+    const share = targets.length > 1 ? 2 : 1;
     let aggregateChars = 0;
     let truncated = false;
     const perRelayStats = {};
@@ -541,6 +559,10 @@ export class RelayPool {
 
     const fetchRelay = async (url) => {
       const relayIds = new Set();
+      const relayEvents = [];
+      eventsByRelay[url] = relayEvents;
+      let relayAdded = 0;
+      let relayChars = 0;
       let until = Number.isInteger(filter.until) ? filter.until : null;
       let largestPage = 0;
       let firstStat = null;
@@ -565,7 +587,8 @@ export class RelayPool {
             accept: (ev) => {
               // Relay output is untrusted: only matching events may move the cursor
               if (!matches(ev, until) || pageIds.has(ev.id)) return false;
-              if (!relayIds.has(ev.id)) {
+              const firstFromRelay = !relayIds.has(ev.id);
+              if (firstFromRelay) {
                 if (relayIds.size >= maxRawEventsPerRelay) {
                   overLimit = true;
                   return false;
@@ -576,14 +599,29 @@ export class RelayPool {
               pageIds.add(ev.id);
               if (oldest === null || ev.created_at < oldest) oldest = ev.created_at;
               rawIds.add(ev.id);
-              if (keptIds.has(ev.id) || (keep && !keep(ev))) return false;
+              if (!firstFromRelay || (keep && !keep(ev))) return false;
+              const copies = keptById.get(ev.id);
+              const same = copies?.find((kept) => isSameEvent(kept, ev));
+              if (same) {
+                relayEvents.push(same);
+                return false;
+              }
               const size = typeof ev.content === 'string' ? ev.content.length : 0;
-              if (events.length >= maxEvents || aggregateChars + size > maxAggregateChars) {
+              if (
+                events.length >= maxEvents ||
+                aggregateChars + size > maxAggregateChars ||
+                relayAdded >= maxEvents / share ||
+                relayChars + size > maxAggregateChars / share
+              ) {
                 truncated = true;
                 return false;
               }
-              keptIds.add(ev.id);
+              if (copies) copies.push(ev);
+              else keptById.set(ev.id, [ev]);
               aggregateChars += size;
+              relayChars += size;
+              relayAdded++;
+              relayEvents.push(ev);
               events.push(ev);
               return false; // Already buffered above, across pages and relays
             },
@@ -642,6 +680,7 @@ export class RelayPool {
 
     return {
       events,
+      eventsByRelay,
       rawCount: rawIds.size,
       eoseRelays,
       closedRelays,

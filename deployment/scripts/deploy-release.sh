@@ -19,6 +19,15 @@ for arg in "$@"; do
   fi
 done
 
+if [[ ! "$APP" =~ ^(all|portal|calendar|tasks|notes)$ ]]; then
+  echo "Usage: $0 [all|portal|calendar|tasks|notes] [--execute]" >&2
+  exit 1
+fi
+if [[ ! "$RELEASE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "ERROR: Invalid ECHOES_RELEASE_ID." >&2
+  exit 1
+fi
+
 if [[ "$APP" == "all" ]]; then
   APPS=(portal calendar tasks notes)
 else

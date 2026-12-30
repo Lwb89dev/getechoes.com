@@ -17,9 +17,9 @@
 
 import {
   getDTag,
-  isAuthenticNostrEvent,
+  groupCandidatesByCoordinate,
   looksLikeNip44Payload,
-  selectNewestPerCoordinate,
+  newestAuthenticEvents,
 } from '../../packages/echoes_nostr/event.js';
 import { PullIndex } from '../../packages/echoes_storage/pull_index.js';
 import {
@@ -30,6 +30,7 @@ import {
   MAX_NOTE_EVENT_CONTENT_CHARS,
   TIMESTAMP_MATCH_TOLERANCE_MS,
   MAX_FUTURE_SKEW_SEC,
+  attachmentWithoutLocalPath,
   computeShareDTag,
   computeShareEditDTag,
   noteFromJson,
@@ -43,6 +44,15 @@ const MAX_INBOUND_SHARES = 500;
 const MAX_NOTES_AGGREGATE_CHARS = 48 * 1024 * 1024;
 const FOREIGN_DTAG_PREFIXES = ['epochs:', 'astraea-invite:', 'checkmarks:'];
 const SHARE_DTAG_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * `localPath` names a blob on the device that wrote the note. Trusting a received one would
+ * let a collaborator make this device upload, and share with them, any attachment it holds.
+ */
+function noteFromRemoteJson(raw) {
+  const note = noteFromJson(raw);
+  return { ...note, attachments: note.attachments.map(attachmentWithoutLocalPath) };
+}
 
 export class NotesSyncService {
   constructor({ storage, relayPool, signerManager, attachmentService, logger, isNoteBeingEdited = () => false, onConflict = null }) {
@@ -158,7 +168,7 @@ export class NotesSyncService {
 
   async deleteRemoteNote(note, relays) {
     const pubkey = this.signerManager.getState().pubkeyHex;
-    if (!pubkey) return { done: true };
+    if (!pubkey) throw new Error('No signer connected');
 
     // Track local deletion tombstone to prevent stale relay resurrection in browser
     const deletedIds = new Set((await this.storage.getKv('deleted_note_ids', [])) || []);
@@ -170,26 +180,25 @@ export class NotesSyncService {
       const abandoned = new Set((await this.storage.getKv('abandoned_shares', [])) || []);
       abandoned.add(note.id);
       await this.storage.setKv('abandoned_shares', [...abandoned]);
-      try {
-        const editDTag = await computeShareEditDTag(note.ownerPubkey, note.id);
-        const ct = await this.signerManager.nip44Encrypt(
-          note.ownerPubkey,
-          JSON.stringify({ [CONTROL_TYPE_KEY]: CONTROL_LEAVE, id: note.id })
-        );
-        const signed = await this.signerManager.signEvent({
-          kind: NOTE_EVENT_KIND,
-          created_at: Math.floor(Date.now() / 1000),
-          tags: [['d', editDTag], ['p', note.ownerPubkey]],
-          content: ct,
-        });
-        await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
-      } catch { /* best-effort */ }
-      return { done: true };
+      const editDTag = await computeShareEditDTag(note.ownerPubkey, note.id);
+      const ct = await this.signerManager.nip44Encrypt(
+        note.ownerPubkey,
+        JSON.stringify({ [CONTROL_TYPE_KEY]: CONTROL_LEAVE, id: note.id })
+      );
+      const signed = await this.signerManager.signEvent({
+        kind: NOTE_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [['d', editDTag], ['p', note.ownerPubkey]],
+        content: ct,
+      });
+      const res = await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+      return res.ok ? { done: true } : { done: false, error: 'No relay accepted leaving the shared note' };
     }
 
     // Revoke all shared copies + send NIP-09 for own note
+    let accepted = true;
     for (const recipientHex of note.sharedWith || []) {
-      await this.revokeShare(note.id, recipientHex, relays).catch(() => {});
+      if (!(await this.revokeShare(note.id, recipientHex, relays)).done) accepted = false;
     }
 
     if (note.nostrEventId) {
@@ -202,14 +211,14 @@ export class NotesSyncService {
         ],
         content: '',
       });
-      await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+      if (!(await this.relayPool.publishEvent(relays, signed, { mode: 'any' })).ok) accepted = false;
     }
-    return { done: true };
+    return accepted ? { done: true } : { done: false, error: 'No relay accepted the note deletion' };
   }
 
   async revokeShare(noteId, recipientHex, relays) {
     const pubkey = this.signerManager.getState().pubkeyHex;
-    if (!pubkey) return;
+    if (!pubkey) throw new Error('No signer connected');
     const shareDTag = await computeShareDTag(recipientHex, noteId);
     const signed = await this.signerManager.signEvent({
       kind: NOTE_DELETION_KIND,
@@ -217,7 +226,8 @@ export class NotesSyncService {
       tags: [['a', `${NOTE_EVENT_KIND}:${pubkey}:${shareDTag}`]],
       content: '',
     });
-    await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+    const res = await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
+    return res.ok ? { done: true } : { done: false, error: 'No relay accepted the share revocation' };
   }
 
   /** `onProgress()` is called after every merged note. */
@@ -267,27 +277,31 @@ export class NotesSyncService {
     let mergedCount = 0;
 
     // 1. Own self-encrypted notes (`d` tag is NOT epochs: and NOT astraea-invite: and NOT a 64-hex share hash)
-    const ownCoords = selectNewestPerCoordinate(ownRes.events, { maxCoordinates: MAX_OWN_NOTES });
+    const ownEvents = Object.values(ownRes.eventsByRelay).map((events) =>
+      events.filter(
+        (ev) =>
+          !ev.tags.some((t) => t[0] === 'p') && // Skip outbound share copies authored by self
+          !deletedIds.has(getDTag(ev)) &&
+          looksLikeNip44Payload(ev.content)
+      )
+    );
+    const ownNotes = newestAuthenticEvents(
+      groupCandidatesByCoordinate(ownEvents, { maxCoordinates: MAX_OWN_NOTES * 2 }),
+      {
+        expectedPubkey: pubkey,
+        expectedKind: NOTE_EVENT_KIND,
+        maxContentChars: MAX_NOTE_EVENT_CONTENT_CHARS,
+        maxFutureSkewSec: MAX_FUTURE_SKEW_SEC,
+      },
+      { findKnown: (ev) => pullIndex.findUnchanged(`own:${getDTag(ev)}`, ev.id) }
+    );
 
-    for (const ev of ownCoords.values()) {
-      const d = getDTag(ev) || '';
-      if (ev.tags.some((t) => t[0] === 'p')) continue; // Skip outbound share copies authored by self
-      if (deletedIds.has(d) || !looksLikeNip44Payload(ev.content)) continue;
-      if (await pullIndex.findUnchanged(`own:${d}`, ev.id)) continue;
-      if (
-        !(await isAuthenticNostrEvent(ev, {
-          expectedPubkey: pubkey,
-          expectedKind: NOTE_EVENT_KIND,
-          maxContentChars: MAX_NOTE_EVENT_CONTENT_CHARS,
-          maxFutureSkewSec: MAX_FUTURE_SKEW_SEC,
-        }))
-      ) {
-        continue;
-      }
-
+    for await (const { ev, known } of ownNotes) {
+      if (known) continue;
+      const d = getDTag(ev);
       try {
         const plain = await this.signerManager.nip44Decrypt(pubkey, ev.content);
-        const incoming = noteFromJson(JSON.parse(plain));
+        const incoming = noteFromRemoteJson(JSON.parse(plain));
         if (incoming.id !== d) continue;
 
         const diffMs = Math.abs(Date.parse(incoming.updatedAt) - ev.created_at * 1000);
@@ -313,20 +327,20 @@ export class NotesSyncService {
     }
 
     // 2. Incoming shared notes & recipient edit proposals/leave controls (`#p: [pubkey]`)
-    const shareCoords = selectNewestPerCoordinate(shareRes.events, { maxCoordinates: MAX_INBOUND_SHARES });
+    const shareKeyOf = (ev) => `share:${ev.pubkey}:${getDTag(ev)}`;
+    const shares = newestAuthenticEvents(
+      groupCandidatesByCoordinate(Object.values(shareRes.eventsByRelay), { maxCoordinates: MAX_INBOUND_SHARES }),
+      {
+        expectedKind: NOTE_EVENT_KIND,
+        maxContentChars: MAX_NOTE_EVENT_CONTENT_CHARS,
+        maxFutureSkewSec: MAX_FUTURE_SKEW_SEC,
+      },
+      { findKnown: (ev) => pullIndex.findUnchanged(shareKeyOf(ev), ev.id) }
+    );
 
-    for (const ev of shareCoords.values()) {
-      const shareKey = `share:${ev.pubkey}:${getDTag(ev)}`;
-      if (await pullIndex.findUnchanged(shareKey, ev.id)) continue;
-      if (
-        !(await isAuthenticNostrEvent(ev, {
-          expectedKind: NOTE_EVENT_KIND,
-          maxContentChars: MAX_NOTE_EVENT_CONTENT_CHARS,
-          maxFutureSkewSec: MAX_FUTURE_SKEW_SEC,
-        }))
-      ) {
-        continue;
-      }
+    for await (const { ev, known } of shares) {
+      if (known) continue;
+      const shareKey = shareKeyOf(ev);
       const d = getDTag(ev) || '';
       try {
         const plain = await this.signerManager.nip44Decrypt(ev.pubkey, ev.content);
@@ -349,7 +363,7 @@ export class NotesSyncService {
           continue;
         }
 
-        const incoming = noteFromJson(obj);
+        const incoming = noteFromRemoteJson(obj);
         const diffMs = Math.abs(Date.parse(incoming.updatedAt) - ev.created_at * 1000);
         if (diffMs > TIMESTAMP_MATCH_TOLERANCE_MS) continue;
 
@@ -360,7 +374,8 @@ export class NotesSyncService {
           // Owner -> Me (shared-with-me note)
           if (abandonedShares.has(incoming.id)) continue;
           const existing = await this.storage.getRecord(incoming.id);
-          if (existing && !existing.ownerPubkey) continue; // Never overwrite own note with foreign share
+          // Only its owner may update a shared note: other recipients know its id too
+          if (existing && existing.ownerPubkey !== ev.pubkey) continue;
           if (!existing || Date.parse(incoming.updatedAt) > Date.parse(existing.updatedAt)) {
             const stored = { ...incoming, ownerPubkey: ev.pubkey, synced: true, nostrEventId: ev.id };
             if (existing && this.isNoteBeingEdited(incoming.id)) {

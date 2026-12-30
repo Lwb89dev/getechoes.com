@@ -139,3 +139,23 @@ test('QR matrix generator produces valid square matrix for nostrconnect URI', ()
   assert.ok(m.length >= 21);
   assert.equal(m.length, m[0].length);
 });
+
+test('QR codes of version 7 and above draw the alignment patterns on the timing lines', () => {
+  const secondPosition = { 7: 22, 8: 24, 9: 26, 10: 28, 11: 30, 12: 32, 13: 34, 14: 26 };
+  const seen = new Set();
+  for (let len = 140; len <= 455; len += 15) {
+    const m = generateQrMatrix('a'.repeat(len));
+    const version = (m.length - 17) / 4;
+    seen.add(version);
+    const p = secondPosition[version];
+    for (const [r, c] of [[6, p], [p, 6]]) {
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
+          assert.equal(m[r + dr][c + dc], dark ? 1 : 0, `version ${version} at ${r + dr},${c + dc}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual([...seen], [7, 8, 9, 10, 11, 12, 13, 14]);
+});

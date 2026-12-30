@@ -12,9 +12,9 @@ import {
 import { npubEncode } from './packages/echoes_crypto/index.js';
 import {
   RelayPool,
-  isAuthenticNostrEvent,
   looksLikeNip44Payload,
-  selectNewestPerCoordinate,
+  groupCandidatesByCoordinate,
+  newestAuthenticEvents,
   getDTag,
   fetchProfile,
   fetchNip65Relays,
@@ -306,6 +306,9 @@ async function bootPortal() {
     }
     if (portalStorage) await portalStorage.close();
     portalStorage = await new AccountStorage('portal', pubkeyHex).open();
+    portalStorage.onTabEvent((msg) => {
+      if (msg.type === 'data_wiped') window.location.reload();
+    });
     return portalStorage;
   };
 
@@ -394,8 +397,11 @@ async function bootPortal() {
     await signerManager.disconnect();
     await sessionStore.clearSession();
     if (wipeCache && portalStorage) {
-      await portalStorage.deleteAllLocalData();
+      const store = portalStorage;
       portalStorage = null;
+      await store.deleteAllLocalData().catch((err) => {
+        toast.show(`Signed out, but the local data is not deleted yet. ${err.message}.`, { tone: 'error' });
+      });
     } else if (portalStorage) {
       await portalStorage.close();
       portalStorage = null;
@@ -443,7 +449,7 @@ async function bootPortal() {
     const body = el(
       'div',
       { style: { display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '0.9rem', color: 'var(--text-secondary)' } },
-      el('p', { style: { margin: 0 } }, 'Echoes Mail is planned as the fourth pillar of the Echoes ecosystem — both a native Android app and an independent PWA at mail.getechoes.com.'),
+      el('p', { style: { margin: 0 } }, `Echoes Mail is planned as the fourth pillar of the Echoes ecosystem — both a native Android app and an independent PWA${config.origins.mail ? ` at ${new URL(config.origins.mail).host}` : ''}.`),
       el(
         'div',
         { class: 'surface-card', style: { padding: '12px', display: 'flex', flexDirection: 'column', gap: '6px' } },
@@ -1244,12 +1250,16 @@ async function bootPortal() {
 
     pool?.closeAll();
     pool = new RelayPool();
+    // After a sign-out or account switch this refresh must not touch the new account's data
+    const refreshPool = pool;
+    const isCurrent = () => activePubkeyHex === pubkeyHex && pool === refreshPool;
 
     const seedRelays = getEffectiveRelays();
     const [profile, nip65] = await Promise.all([
-      fetchProfile(pool, pubkeyHex, seedRelays).catch(() => null),
-      fetchNip65Relays(pool, pubkeyHex, seedRelays).catch(() => []),
+      fetchProfile(refreshPool, pubkeyHex, seedRelays).catch(() => null),
+      fetchNip65Relays(refreshPool, pubkeyHex, seedRelays).catch(() => []),
     ]);
+    if (!isCurrent()) return;
     if (profile) {
       currentProfile = profile;
       updateAccountButton(pubkeyHex);
@@ -1264,7 +1274,7 @@ async function bootPortal() {
     try {
       // Clean independent parallel queries per protocol, each paged past the relay's per-REQ cap
       const [res30078, resTasks, resCompat] = await Promise.all([
-        pool.fetchAllEvents(
+        refreshPool.fetchAllEvents(
           relays,
           { authors: [pubkeyHex], kinds: [CALENDAR_EVENT_KIND] },
           {
@@ -1277,7 +1287,7 @@ async function bootPortal() {
             },
           }
         ),
-        pool.fetchAllEvents(
+        refreshPool.fetchAllEvents(
           relays,
           { authors: [pubkeyHex], kinds: [TASK_EVENT_KIND] },
           {
@@ -1286,7 +1296,7 @@ async function bootPortal() {
             keep: (ev) => Boolean(getDTag(ev)?.startsWith(TASK_DTAG_PREFIX)),
           }
         ),
-        pool.fetchAllEvents(
+        refreshPool.fetchAllEvents(
           relays,
           {
             authors: [pubkeyHex],
@@ -1297,18 +1307,11 @@ async function bootPortal() {
               NIP52_TIME_EVENT_KIND,
             ],
           },
-          { timeoutMs: 12_000, maxEvents: 5000 }
+          { timeoutMs: 12_000, maxEvents: 10_000 }
         ),
       ]);
 
-      const allRaw = [];
-      const seenIds = new Set();
-      for (const ev of [...res30078.events, ...resTasks.events, ...resCompat.events]) {
-        if (!seenIds.has(ev.id)) {
-          seenIds.add(ev.id);
-          allRaw.push(ev);
-        }
-      }
+      const eventsPerRelay = [res30078, resTasks, resCompat].flatMap((r) => Object.values(r.eventsByRelay));
       const eoseSet = new Set([
         ...(res30078.eoseRelays || []),
         ...(resTasks.eoseRelays || []),
@@ -1330,9 +1333,20 @@ async function bootPortal() {
       const knownTombstones = new Set(dashState.tombstoneIds);
       const tombstoneIds = [];
 
-      const byCoord = selectNewestPerCoordinate(allRaw, { maxCoordinates: 20_000 });
-      for (const ev of byCoord.values()) {
-        const isNativeEvent = ev.kind === CALENDAR_EVENT_KIND && getDTag(ev).startsWith(CALENDAR_DTAG_PREFIX);
+      const isNativeCalendarEvent = (ev) =>
+        ev.kind === CALENDAR_EVENT_KIND && getDTag(ev).startsWith(CALENDAR_DTAG_PREFIX);
+      const byCoord = groupCandidatesByCoordinate(eventsPerRelay, { maxCoordinates: 20_000 });
+      const newestEvents = newestAuthenticEvents(byCoord, { expectedPubkey: pubkeyHex }, {
+        // Items decrypted earlier were verified then
+        findKnown: (ev) =>
+          knownTombstones.has(ev.id) ||
+          (isNativeCalendarEvent(ev) && knownEvents.has(ev.id)) ||
+          (ev.kind === TASK_EVENT_KIND && knownTasks.has(ev.id)) ||
+          (ev.kind === NOTE_EVENT_KIND && knownNotes.has(ev.id)),
+      });
+      for await (const { ev } of newestEvents) {
+        if (!isCurrent()) return;
+        const isNativeEvent = isNativeCalendarEvent(ev);
         if (knownTombstones.has(ev.id)) {
           tombstoneIds.push(ev.id);
           continue;
@@ -1354,7 +1368,6 @@ async function bootPortal() {
           // Outbound share copies and plaintext records of other apps are not notes
           if (ev.tags.some((t) => t[0] === 'p') || !looksLikeNip44Payload(ev.content)) continue;
         }
-        if (!(await isAuthenticNostrEvent(ev, { expectedPubkey: pubkeyHex }))) continue;
         const d = getDTag(ev) || '';
         if (ev.kind === FORMSTR_PRIVATE_EVENT_KIND) {
           formstrRawByCoord.set(`${ev.kind}:${pubkeyHex}:${d}`, ev);
@@ -1386,7 +1399,16 @@ async function bootPortal() {
             if (parsed.id === d) notes.push({ ...parsed, nostrEventId: ev.id });
           }
         } catch {
-          /* skip foreign kind-30078 or undecryptable */
+          // Foreign or undecryptable. If the signer failed on an update, keep the older copy
+          const older = (items, prefix) => items.find((x) => prefix + x.id === d);
+          if (isNativeEvent) {
+            const known = older(dashState.calEvents, CALENDAR_DTAG_PREFIX);
+            if (known) calMap.set(known.id, known);
+          } else if (ev.kind === TASK_EVENT_KIND || ev.kind === NOTE_EVENT_KIND) {
+            const isTask = ev.kind === TASK_EVENT_KIND;
+            const known = isTask ? older(dashState.tasks, TASK_DTAG_PREFIX) : older(dashState.notes, '');
+            if (known) (isTask ? tasks : notes).push(known);
+          }
         }
       }
 
@@ -1403,6 +1425,7 @@ async function bootPortal() {
         }
       }
 
+      if (!isCurrent()) return;
       dashState.calEvents = [...calMap.values()];
       dashState.tasks = tasks;
       dashState.notes = notes;
@@ -1419,16 +1442,26 @@ async function bootPortal() {
         );
       }
     } catch (err) {
+      if (!isCurrent()) return;
       syncBannerNote = `Offline / relay refresh issue: ${err?.message || 'showing cached data'}`;
       setSyncButtonVisualState(syncBtn, 'error');
       if (force) toast.show(syncBannerNote, { tone: 'warn' });
     } finally {
-      isSyncing = false;
-      renderDashboard();
+      if (isCurrent()) {
+        isSyncing = false;
+        renderDashboard();
+      }
     }
   };
 
   const enterDashboard = async (pubkeyHex, { forceRefresh = false } = {}) => {
+    if (activePubkeyHex !== pubkeyHex) {
+      // Abandon a refresh still running for the previous account
+      pool?.closeAll();
+      pool = null;
+      isSyncing = false;
+      syncBannerNote = null;
+    }
     activePubkeyHex = pubkeyHex;
     const hadCache = await hydrateFromCache(pubkeyHex);
     updateAccountButton(pubkeyHex);

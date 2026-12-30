@@ -5,11 +5,11 @@
 
 ## Context
 
-The Echoes Portal (`getechoes.com`) serves both as the lightweight unauthenticated landing page and, once signed in via NIP-07 or NIP-46, as the user's unified daily workspace dashboard across Calendar (Astraea), Tasks (Kairos), and Notes (Echoes).
+The Echoes Portal (`getechoes.one`) serves both as the lightweight unauthenticated landing page and, once signed in via NIP-07 or NIP-46, as the user's unified daily workspace dashboard across Calendar (Astraea), Tasks (Kairos), and Notes (Echoes).
 
 Two architectural needs emerged from real usage:
 1. Navigating between Portal and the independent app origins (`calendar.*`, `tasks.*`, `notes.*`) previously forced Portal to re-fetch and re-decrypt every event, task, and note on each return.
-2. The ecosystem is planned to expand with **Echoes Mail** — a decentralized, end-to-end encrypted email client over Nostr shipping both as a native Android application and as an independent web application (`mail.getechoes.com`).
+2. The ecosystem is planned to expand with **Echoes Mail** — a decentralized, end-to-end encrypted email client over Nostr shipping both as a native Android application and as an independent web application (`mail.getechoes.one`).
 
 ## Decision
 
@@ -25,7 +25,7 @@ Two architectural needs emerged from real usage:
    - Planned Echoes Mail protocol boundary:
      - Same single Nostr identity (NIP-07 / NIP-46 on web, Amber / local key on Android; zero raw `nsec` in browser).
      - NIP-17 / NIP-59 gift-wrapped encrypted messages + NIP-44 v2 payloads for Nostr-native mail, plus an optional self-hostable Nostr↔SMTP/IMAP bridge for legacy email interoperability.
-     - Independent origin (`mail.getechoes.com`), independent service worker, independent `AccountStorage('mail', pubkeyHex)`, and a plug-in Dashboard column + global search integration when implemented.
+     - Independent origin (`mail.getechoes.one`), independent service worker, independent `AccountStorage('mail', pubkeyHex)`, and a plug-in Dashboard column + global search integration when implemented.
 
 ## Consequences
 

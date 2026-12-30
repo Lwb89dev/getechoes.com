@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'echoes-notes-v3';
+const CACHE_VERSION = 'echoes-notes-v4';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -39,7 +39,10 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok) caches.open(CACHE_VERSION).then((c) => c.put('./index.html', res.clone()));
+          if (res.ok) {
+            const copy = res.clone(); // Clone now: the page consumes `res` before the cache opens
+            caches.open(CACHE_VERSION).then((c) => c.put('./index.html', copy));
+          }
           return res;
         })
         .catch(() => caches.match('./index.html'))
@@ -50,7 +53,10 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(req)
       .then((res) => {
-        if (res.ok && res.type === 'basic') caches.open(CACHE_VERSION).then((c) => c.put(req, res.clone()));
+        if (res.ok && res.type === 'basic') {
+          const copy = res.clone();
+          caches.open(CACHE_VERSION).then((c) => c.put(req, copy));
+        }
         return res;
       })
       .catch(() => caches.match(req))

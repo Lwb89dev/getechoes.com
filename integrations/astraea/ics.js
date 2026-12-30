@@ -121,7 +121,7 @@ export function encodeIcs(events) {
 
 function resolveIcsTimezone(rawTz) {
   if (!rawTz) return 'UTC';
-  const cleaned = rawTz.replace(/^"|"$/g, '').trim();
+  const cleaned = rawTz.slice(0, 200).replace(/^"|"$/g, '').trim();
   if (WINDOWS_TZ_MAP[cleaned]) return WINDOWS_TZ_MAP[cleaned];
   // Handle path-prefixed zones like /mozilla.org/20050126_1/Europe/Rome
   const ianaMatch = cleaned.match(/([A-Za-z_]+\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?)$/);

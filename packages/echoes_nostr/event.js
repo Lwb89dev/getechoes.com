@@ -121,28 +121,62 @@ export async function verifySignedAgainstUnsigned(signed, unsigned, expectedPubk
   return true;
 }
 
+/** NIP-01 order for addressable events: newest first, ties broken by the lowest event id. */
+function compareNewestFirst(a, b) {
+  return b.created_at - a.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
 /**
- * Pre-crypto DoS defense: for addressable events (30000..39999), keep only the
- * single newest event per `(kind, pubkey, d)` coordinate before running BIP-340
- * verification and NIP-44 decryption. Ties break deterministically by lowest event ID (NIP-01).
+ * Pre-crypto DoS defense: groups addressable events by `(kind, pubkey, d)` coordinate and
+ * keeps only the newest event of each relay, newest first.
+ *
+ * A single winner must not be picked before verification: one relay could then hide the
+ * genuine record behind a forged newer one. An honest relay's newest event is genuine, so
+ * trying one candidate per relay finds it at a cost bounded by the number of relays.
+ *
+ * `eventsPerRelay` is a list of event arrays, one per relay (see `fetchAllEvents`).
  */
-export function selectNewestPerCoordinate(events, { dPrefix = null, maxCoordinates = 512 } = {}) {
-  const best = new Map();
-  for (const ev of events) {
-    const d = getDTag(ev);
-    if (d == null) continue;
-    if (dPrefix !== null && !d.startsWith(dPrefix)) continue;
-    const coord = `${ev.kind}:${ev.pubkey}:${d}`;
-    const prev = best.get(coord);
-    if (!prev) {
-      if (best.size >= maxCoordinates) continue;
-      best.set(coord, ev);
-    } else if (
-      ev.created_at > prev.created_at ||
-      (ev.created_at === prev.created_at && ev.id < prev.id)
-    ) {
-      best.set(coord, ev);
+export function groupCandidatesByCoordinate(eventsPerRelay, { kinds = null, dPrefix = null, maxCoordinates = 512 } = {}) {
+  const groups = new Map();
+  for (const events of eventsPerRelay) {
+    const newest = new Map();
+    for (const ev of events) {
+      if (kinds && !kinds.includes(ev.kind)) continue;
+      const d = getDTag(ev);
+      if (d == null || (dPrefix !== null && !d.startsWith(dPrefix))) continue;
+      const coord = `${ev.kind}:${ev.pubkey}:${d}`;
+      const prev = newest.get(coord);
+      if (!prev || compareNewestFirst(ev, prev) < 0) newest.set(coord, ev);
+    }
+    for (const [coord, ev] of newest) {
+      const group = groups.get(coord);
+      if (group) {
+        if (!group.includes(ev)) group.push(ev);
+      } else if (groups.size < maxCoordinates) {
+        groups.set(coord, [ev]);
+      }
     }
   }
-  return best;
+  for (const group of groups.values()) group.sort(compareNewestFirst);
+  return groups;
+}
+
+/**
+ * Yields `{ ev, known }` with the newest authentic event of every group.
+ * `findKnown(ev)` may return a truthy value for an event id that was verified before, which
+ * skips the signature check and is passed on as `known`. The id must still match the event:
+ * a relay could otherwise reuse a known id with a later date to hide a genuine update.
+ * `onRejected(ev)` reports forged events.
+ */
+export async function* newestAuthenticEvents(groups, authOptions, { findKnown = null, onRejected = null } = {}) {
+  for (const candidates of groups.values()) {
+    for (const ev of candidates) {
+      const known = (await findKnown?.(ev)) || null;
+      if (known ? (await computeEventId(ev)) === ev.id : await isAuthenticNostrEvent(ev, authOptions)) {
+        yield { ev, known };
+        break;
+      }
+      onRejected?.(ev);
+    }
+  }
 }

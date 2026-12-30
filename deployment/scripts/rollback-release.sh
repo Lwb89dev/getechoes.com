@@ -40,6 +40,11 @@ else
   TARGET_RELEASE="$(ls -1 "$RELEASES_DIR" | grep -v "^${CURRENT_TARGET}$" | sort | tail -n 1 || true)"
 fi
 
+if [[ -n "$TARGET_RELEASE" && ! "$TARGET_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "ERROR: Invalid release id." >&2
+  exit 1
+fi
+
 if [[ -z "$TARGET_RELEASE" || ! -d "$RELEASES_DIR/$TARGET_RELEASE" ]]; then
   echo "ERROR: No valid previous release found to roll back to in $RELEASES_DIR" >&2
   exit 1
