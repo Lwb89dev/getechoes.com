@@ -1,69 +1,124 @@
-# Echoes Web — Decentralized Productivity Suite
+<p align="center">
+  <img src="docs/media/hero.webp" alt="Echoes: the dashboard, calendar, tasks and notes side by side" width="100%">
+</p>
 
-**One identity. Your data. Your workspace.**
+<h1 align="center">Echoes for the web</h1>
 
-Echoes Web is the local-first, privacy-first, Nostr-powered web counterpart to the Echoes Android ecosystem:
+<p align="center">
+  A calendar, a task list and a notebook that belong to you.<br>
+  Encrypted on your device, synced over <a href="https://nostr.com">Nostr</a>, usable offline.
+</p>
 
-- **Echoes Portal** (`https://echoes.<TLD>`) — Lightweight public homepage & optional authenticated overview.
-- **Echoes Calendar** (`https://calendar.echoes.<TLD>`) — Web counterpart to [Astraea](https://github.com/Lwb89dev/astraea) (`kind: 30078`, `d: epochs:<id>`, Formstr `32123`/`32678`, NIP-52 `31922`/`31923`, `.ics` / encrypted `.ics.json`).
-- **Echoes Tasks** (`https://tasks.echoes.<TLD>`) — Web counterpart to [Kairos](https://github.com/Lwb89dev/kairos) (`kind: 30789`, `d: checkmarks:<id>`, one-way Astraea Calendar mirror).
-- **Echoes Notes** (`https://notes.echoes.<TLD>`) — Web counterpart to [Echoes Notes](https://github.com/Lwb89dev/echoes) (`kind: 30078`, Markdown + `++underline++`, Checklists, Diary timeline, `[[wikilinks]]`, hub-and-spoke E2EE sharing, Blossom/NIP-96 AES-256-GCM attachments).
+<p align="center">
+  <a href="https://github.com/Lwb89dev/getechoes.com/actions/workflows/ci.yml"><img src="https://github.com/Lwb89dev/getechoes.com/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-7C4DFF" alt="License: GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/runtime_dependencies-0-00A896" alt="Zero runtime dependencies">
+  <img src="https://img.shields.io/badge/languages-27-FF4F78" alt="27 languages">
+</p>
 
-## Security & Architecture Highlights
+This repository holds the source of **getechoes.com**: a home page with a personal dashboard, and three web apps that match the Echoes apps for Android. You sign in with your Nostr identity. There is no Echoes account and no Echoes server holding your data: the apps encrypt your events, tasks and notes in the browser and store them on the Nostr relays you choose.
 
-- **Zero raw private keys**: Authenticates exclusively via **NIP-07** browser extensions (with explicit NIP-44 capability verification) and **NIP-46** remote signers (`bunker://` and `nostrconnect://` QR). No raw `nsec`/hex input, generation, storage, or developer bypass mode exists.
-- **Zero third-party runtime dependencies**: Audited pure-ESM secp256k1 / BIP-340 Schnorr / ChaCha20 / NIP-44 v2 (verified against official `nip44.vectors.json`) + native WebCrypto AES-256-GCM & PBKDF2-HMAC-SHA256.
-- **Strict CSP**: Runs under `script-src 'self'` with zero `innerHTML` and zero `localStorage` secrets.
-- **Independent PWAs & account isolation**: Each app has its own origin, manifest, service worker, and account-scoped IndexedDB databases (`echoes_<app>_acct_<prefix>`), plus optional local passphrase encryption and 27 upstream languages.
+> **Status:** version 0.1.0, before the first public release. The code has automated tests but has not had an independent security audit.
 
-## Quick Start (Development & Testing)
+## The apps
 
-Requires **Node.js >= 22** (tested on Node v26.13.1). Zero `npm install` step needed.
+### Portal
+
+The home page introduces the suite. Once you sign in, it becomes a dashboard with today's events, tasks that are due, recent notes and one search box for all of them.
+
+<img src="docs/media/portal.webp" alt="Portal dashboard with today's events, pending tasks and recent notes" width="100%">
+
+### Calendar
+
+Month, week, day and agenda views, with recurring events, reminders, time zones, locations and invitations. It imports and exports `.ics` files and works with [Calendar by Formstr](https://calendar.formstr.app).
+
+<img src="docs/media/calendar.webp" alt="Month view in Echoes Calendar with an event selected" width="100%">
+
+### Tasks
+
+Smart lists, tags, priorities, due dates and batch actions. A task with a due date can also appear in your calendar.
+
+<img src="docs/media/tasks.webp" alt="Task list in Echoes Tasks with one task open" width="100%">
+
+### Notes
+
+Markdown notes, checklists and a diary, connected with `[[wikilinks]]`. You can share a note with another Nostr user and add encrypted attachments.
+
+<img src="docs/media/notes-editor.webp" alt="Echoes Notes with a Markdown note open next to the list" width="100%">
+
+### On your phone
+
+Each app is a separate PWA, so you can install only the ones you want.
+
+<p align="center">
+  <img src="docs/media/portal-mobile.webp" alt="Portal on a phone" width="30%">
+  <img src="docs/media/calendar-mobile.webp" alt="Calendar agenda on a phone" width="30%">
+  <img src="docs/media/tasks-mobile.webp" alt="Tasks on a phone" width="30%">
+</p>
+
+<sub>All screenshots show made-up data from a throwaway demo identity.</sub>
+
+## How your data is protected
+
+- **Your private key stays in your signer.** Sign in with a browser extension (NIP-07) or a remote signer such as Amber (NIP-46). Echoes never asks for an `nsec`, and has no way to enter one.
+- **Relays see only ciphertext.** Events, tasks and notes are encrypted with NIP-44 v2 before they leave the browser. Relays can still see your public key, when you publish, how large each record is, and whom you share with.
+- **It works offline.** Data is kept in IndexedDB, separately for each app and account. You can add a passphrase to encrypt the local copy too.
+- **No third-party code at runtime.** The apps are plain JavaScript modules with no runtime dependencies, served under a strict Content Security Policy.
+
+See the [security review](docs/security-review.md) and [known limitations](docs/known-limitations.md) for the details, and [SECURITY.md](SECURITY.md) to report a vulnerability.
+
+## Works with the Android apps
+
+The web apps use the same formats as their Android counterparts, so both stay in sync through your relays.
+
+| Web app | Android app | Nostr event kind |
+|---|---|---|
+| Calendar | [astraea](https://github.com/Lwb89dev/astraea) | `30078`, plus Formstr `32123` / `32678` and read-only NIP-52 |
+| Tasks | [kairos](https://github.com/Lwb89dev/kairos) | `30789` |
+| Notes | [echoes](https://github.com/Lwb89dev/echoes) | `30078` |
+
+## Run it locally
+
+You need Node.js 22 or later. There is nothing to install.
 
 ```bash
-# 1. Verify upstream lock, 27-language locales, and static security invariants
-./scripts/check-upstream
-
-# 2. Run all unit, integration, Android interoperability, and security tests
-./scripts/test-all
-
-# 3. Build all 4 independent production apps into dist/ (+ SHA256SUMS.txt & sbom.json)
-ECHOES_ENV=staging ECHOES_ROOT_DOMAIN=echoes.lwb.one ./scripts/build-all
-
-# 4. Run headless browser verification (Chromium/Brave)
-node tests/browser/verify_browser.mjs
-
-# 5. Dry-run atomic deployment
-./scripts/deploy all
+git clone https://github.com/Lwb89dev/getechoes.com.git
+cd getechoes.com
+npm run dev
 ```
 
-## Repository Layout
+| App | Address |
+|---|---|
+| Portal | http://localhost:4170 |
+| Calendar | http://localhost:4171 |
+| Tasks | http://localhost:4172 |
+| Notes | http://localhost:4173 |
+
+Run the tests with `npm test`. If you have Brave at `/usr/bin/brave`, `node tests/browser/verify_browser.mjs` also checks the built apps in a real browser.
+
+## Build and host it yourself
+
+The build produces four static sites, so any web server can host them. Set your own domain when you build:
+
+```bash
+ECHOES_ENV=production ECHOES_ROOT_DOMAIN=example.com npm run build
+```
+
+The output goes to `dist/`, with checksums and a software bill of materials. The [deployment guide](docs/deployment-guide.md) covers DNS, Caddy, Nginx and rollbacks.
+
+## Project layout
 
 ```text
-echoes-web/
-├── apps/               # portal, calendar, tasks, notes (independent PWAs)
-├── packages/           # echoes_{core,crypto,nostr,signer,storage,sync,design,platform,testkit}
-├── integrations/       # upstream wire codecs: astraea, kairos, echoes
-├── assets/             # resized upstream icons & compiled 27-language JSON locales
-├── tests/              # unit, integration, interoperability, security, browser, fixtures
-├── deployment/         # Caddy, Nginx, staging config, atomic deploy & rollback scripts
-├── scripts/            # build-all, test-all, audit-upstream, check-upstream, deploy
-├── docs/               # audits, protocol spec, parity matrix, ADRs, screenshots, guides
-└── upstream.lock.json  # pinned upstream commits & protocol versions
+apps/            portal, calendar, tasks, notes
+packages/        shared code: crypto, Nostr, signers, storage, sync, design
+integrations/    data formats shared with the Android apps
+tests/           unit, integration, interoperability, security and browser tests
+deployment/      Caddy and Nginx examples, deploy and rollback scripts
+docs/            protocol, security, architecture and deployment documentation
 ```
 
-## Documentation
-
-- [Upstream Technical Audit](docs/upstream-audit.md) & [Upstream Compatibility](docs/upstream-compatibility.md)
-- [Verified Nostr Protocol Specification](docs/protocol-specification.md)
-- [Feature Parity Matrix](docs/feature-parity-matrix.md)
-- [Design System Audit](docs/design-system-audit.md)
-- [Architecture Decision Records](docs/architecture-decisions/) (`ADR-001`, `ADR-002`)
-- [Security Review & Threat Model](docs/security-review.md) & [SECURITY.md](SECURITY.md)
-- [Platform Limitations](docs/platform-limitations.md) & [Known Limitations](docs/known-limitations.md)
-- [Browser Compatibility](docs/browser-compatibility.md) & [Performance Report](docs/performance-report.md)
-- [Deployment Guide](docs/deployment-guide.md)
+Good places to start reading: the [protocol specification](docs/protocol-specification.md), the [architecture decisions](docs/architecture-decisions/) and the [feature comparison with Android](docs/feature-parity-matrix.md).
 
 ## License
 
-GNU General Public License v3.0 — see [LICENSE](LICENSE).
+[GNU General Public License v3.0](LICENSE)

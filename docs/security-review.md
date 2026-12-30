@@ -9,7 +9,7 @@ Status: **Verified (Phase 6 Complete — Zero Critical or High Findings Remainin
 3. **Zero Third-Party Runtime Dependencies**: `dist/sbom.json` confirms `0` third-party runtime components.
 4. **Strict CSP Verified in Headless Browser**: All four apps execute with zero console errors or CSP violations under `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob:; connect-src 'self' wss: ws: https:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`.
 5. **Origin & Account Isolation**: Independent origins (`portal`, `calendar`, `tasks`, `notes`), account-scoped IndexedDB databases (`echoes_<app>_acct_<prefix>`), zero `localStorage` usage, zero credentials in URLs/cookies.
-6. **Untrusted Relays & Payloads**: Every inbound event undergoes structural shape checks, NIP-01 ID recomputation, BIP-340 Schnorr verification, expected `kind`/`pubkey`/`d`-tag checks, timestamp skew validation, and bounded payload caps.
+6. **Untrusted Relays & Payloads**: Every inbound event undergoes structural shape checks, NIP-01 ID recomputation, BIP-340 Schnorr verification, expected `kind`/`pubkey`/`d`-tag checks, timestamp skew validation, and bounded payload caps. Tags are capped at 256 per event and 65,536 characters in total: 64 tags would reject batched NIP-09 deletions and let deleted items reappear, while the total size is what bounds hashing cost.
 7. **Safe Rendering**: Zero `innerHTML` usage across all production code; safe DOM Markdown renderer verified against `<script>` and `javascript:` payloads in headless Chromium; SVG/HTML attachments strictly blocked.
 
 ## 2. Threat Model Matrix
