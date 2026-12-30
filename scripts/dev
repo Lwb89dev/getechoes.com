@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+/**
+ * Local development server for Echoes Web.
+ * Builds dist/ with dynamic localhost origins and serves all 4 independent apps:
+ *   Portal:   http://localhost:4170
+ *   Calendar: http://localhost:4171
+ *   Tasks:    http://localhost:4172
+ *   Notes:    http://localhost:4173
+ */
+
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+const DIST = path.join(ROOT, 'dist');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+};
+
+const STRICT_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob:; connect-src 'self' wss: ws: https:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+// Rebuild with dynamic localhost origins (clears any staging/prod ECHOES_ROOT_DOMAIN)
+execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-all')], {
+  cwd: ROOT,
+  stdio: 'inherit',
+  env: { ...process.env, ECHOES_ROOT_DOMAIN: '', ECHOES_ENV: 'development' },
+});
+
+const APPS = [
+  { name: 'Portal', dir: path.join(DIST, 'portal'), port: 4170 },
+  { name: 'Calendar', dir: path.join(DIST, 'calendar'), port: 4171 },
+  { name: 'Tasks', dir: path.join(DIST, 'tasks'), port: 4172 },
+  { name: 'Notes', dir: path.join(DIST, 'notes'), port: 4173 },
+];
+
+for (const app of APPS) {
+  const server = http.createServer((req, res) => {
+    const cleanUrl = (req.url || '/').split('?')[0];
+    let filePath = path.join(app.dir, cleanUrl === '/' ? 'index.html' : cleanUrl);
+    if (!filePath.startsWith(app.dir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(app.dir, 'index.html');
+    }
+    const ext = path.extname(filePath);
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Content-Security-Policy': STRICT_CSP,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-cache',
+    });
+    fs.createReadStream(filePath).pipe(res);
+  });
+  server.listen(app.port, '127.0.0.1', () => {
+    console.log(`  ${app.name.padEnd(9)} -> http://localhost:${app.port}`);
+  });
+}
+
+console.log('\nEchoes Web local dev servers running (Press Ctrl+C to stop):');
