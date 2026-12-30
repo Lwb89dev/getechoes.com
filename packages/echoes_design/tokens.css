@@ -571,6 +571,37 @@ button, .btn {
 
 /* Compact Breakpoint (Mobile: < 600px) */
 @media (max-width: 599px) {
+  .app-topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .topbar-left, .topbar-right {
+    gap: 6px;
+  }
+  .brand-lockup {
+    font-size: 0.94rem;
+    gap: 8px;
+    overflow: hidden;
+  }
+  .brand-lockup span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sync-pill {
+    padding: 4px 8px;
+    font-size: 0.76rem;
+  }
+  .account-btn {
+    padding: 4px;
+    min-width: 38px;
+    justify-content: center;
+  }
+  .account-label {
+    display: none;
+  }
+  .topbar-right .icon-btn[aria-label="Open command palette"] {
+    display: none;
+  }
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: var(--topbar-height) minmax(0, 1fr);

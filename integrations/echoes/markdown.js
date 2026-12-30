@@ -13,7 +13,7 @@
 import { el, sanitizeHref } from '../../packages/echoes_core/sanitize.js';
 
 const INLINE_TOKEN_RE =
-  /(!\[[^\]]*\]\(attachment:\/\/[^)]+\)|\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\+\+[^+]+\+\+|\*[^*]+\*)/g;
+  /(!\[[^\]]*\]\(attachment:\/\/[^)]+\)|\[\[[^\]]+\]\]|\[[^\]]+\]\((?:[^()\s]+|\([^()]*\))+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\+\+[^+]+\+\+|\*[^*]+\*)/g;
 
 function renderInlineNodes(text, { onWikilinkClick, onRenderAttachment }) {
   const nodes = [];

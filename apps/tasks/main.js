@@ -559,7 +559,8 @@ class TasksApp {
           )
         : null;
 
-    this.shell.sidebar.append(newBtn, search, smartNav, tagsSection);
+    this.shell.sidebar.append(newBtn, search, smartNav);
+    if (tagsSection) this.shell.sidebar.append(tagsSection);
   }
 
   renderWorkspace() {
