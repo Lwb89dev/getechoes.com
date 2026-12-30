@@ -1,0 +1,17 @@
+{
+  "name": "echoes-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "description": "Decentralized, privacy-first, offline-capable Echoes productivity suite for the web (Portal, Calendar, Tasks, Notes) on Nostr.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build-all",
+    "test": "node scripts/test-all",
+    "audit:upstream": "node scripts/audit-upstream",
+    "check:upstream": "node scripts/check-upstream"
+  }
+}
