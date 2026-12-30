@@ -53,9 +53,10 @@ function matchesFilter(ev, filter) {
 }
 
 export class FakeNostrRelay {
-  constructor({ rejectAll = false, respectNip09 = true } = {}) {
+  constructor({ rejectAll = false, respectNip09 = true, maxLimit = Infinity } = {}) {
     this.rejectAll = rejectAll;
     this.respectNip09 = respectNip09;
+    this.maxLimit = maxLimit; // Silent per-REQ cap, like strfry's `max_limit`
     this.events = new Map(); // id -> event
     this.clients = new Set();
     this.server = null;
@@ -234,7 +235,7 @@ export class FakeNostrRelay {
       }
       matched.sort((a, b) => b.created_at - a.created_at);
       const limit = filters[0]?.limit;
-      const toSend = typeof limit === 'number' ? matched.slice(0, limit) : matched;
+      const toSend = matched.slice(0, Math.min(typeof limit === 'number' ? limit : Infinity, this.maxLimit));
       for (const ev of toSend) client.send(['EVENT', subId, ev]);
       client.send(['EOSE', subId]);
     } else if (type === 'CLOSE' && typeof msg[1] === 'string') {

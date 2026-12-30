@@ -8,14 +8,170 @@
  * - Toast / Reminder Banner stack & Non-disruptive PWA Update prompt
  */
 
-import { el, clearNode, sanitizeDisplayLabel, truncatePubkey } from '../echoes_core/index.js';
+import {
+  el,
+  clearNode,
+  sanitizeDisplayLabel,
+  truncatePubkey,
+  NOSTR_PROFILE_CLIENTS,
+  DEFAULT_PROFILE_CLIENT_ID,
+  buildProfileUrl,
+} from '../echoes_core/index.js';
 import { createQrSvgElement, npubEncode } from '../echoes_crypto/index.js';
 import {
   detectNip07Extension,
   Nip07Signer,
   Nip46Signer,
   APP_MINIMAL_PERMS,
+  restoreSavedSigner,
 } from '../echoes_signer/index.js';
+
+let syncSvgSeq = 0;
+
+/**
+ * Builds a colorful, CSP-safe inline SVG sync emblem that morphs smoothly into
+ * a luminous orbital aurora ring while syncing and springs back when done.
+ */
+export function createMorphSyncIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const uid = `esync_${++syncSvgSeq}`;
+  const svgNode = (tag, attrs = {}) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  };
+
+  const svg = svgNode('svg', {
+    viewBox: '0 0 24 24',
+    class: 'sync-morph-svg',
+    'aria-hidden': 'true',
+    focusable: 'false',
+  });
+
+  const defs = svgNode('defs');
+  const gradA = svgNode('linearGradient', { id: `${uid}_a`, x1: '0%', y1: '0%', x2: '100%', y2: '100%' });
+  gradA.append(
+    svgNode('stop', { offset: '0%', 'stop-color': '#A67BFF' }),
+    svgNode('stop', { offset: '55%', 'stop-color': '#FF5C8D' }),
+    svgNode('stop', { offset: '100%', 'stop-color': '#F7931A' })
+  );
+  const gradB = svgNode('linearGradient', { id: `${uid}_b`, x1: '100%', y1: '0%', x2: '0%', y2: '100%' });
+  gradB.append(
+    svgNode('stop', { offset: '0%', 'stop-color': '#56E8B8' }),
+    svgNode('stop', { offset: '55%', 'stop-color': '#6BA4FF' }),
+    svgNode('stop', { offset: '100%', 'stop-color': '#B588FF' })
+  );
+  defs.append(gradA, gradB);
+  svg.appendChild(defs);
+
+  // Subtle expanding aurora halo (active during sync + completion ripple)
+  svg.appendChild(
+    svgNode('circle', {
+      cx: 12,
+      cy: 12,
+      r: 10.2,
+      class: 'sync-morph-halo',
+      stroke: `url(#${uid}_b)`,
+      'stroke-dasharray': '10 14',
+    })
+  );
+
+  // Dual opposing morphing orbital arcs
+  const ring = svgNode('g', { class: 'sync-morph-ring' });
+  ring.append(
+    svgNode('circle', {
+      cx: 12,
+      cy: 12,
+      r: 8,
+      class: 'sync-morph-arc sync-morph-arc-a',
+      stroke: `url(#${uid}_a)`,
+    }),
+    svgNode('circle', {
+      cx: 12,
+      cy: 12,
+      r: 8,
+      class: 'sync-morph-arc sync-morph-arc-b',
+      stroke: `url(#${uid}_b)`,
+    })
+  );
+  svg.appendChild(ring);
+
+  // Center luminous energy core
+  svg.appendChild(
+    svgNode('circle', {
+      cx: 12,
+      cy: 12,
+      r: 2.35,
+      class: 'sync-morph-core',
+      fill: `url(#${uid}_a)`,
+    })
+  );
+
+  return svg;
+}
+
+/**
+ * Applies smooth morphing state transitions (`syncing` -> `done` spring settle -> `idle`)
+ * to any button containing a `createMorphSyncIcon()`.
+ */
+export function setSyncButtonVisualState(buttonEl, state) {
+  if (!buttonEl) return;
+  const wasSyncing = buttonEl.classList.contains('is-syncing');
+  buttonEl.classList.toggle('is-syncing', state === 'syncing');
+  buttonEl.classList.toggle('is-sync-err', state === 'error');
+  if (state === 'done' || (wasSyncing && state === 'idle')) {
+    buttonEl.classList.remove('is-sync-done');
+    void buttonEl.offsetWidth;
+    buttonEl.classList.add('is-sync-done');
+    clearTimeout(buttonEl._syncDoneTimer);
+    buttonEl._syncDoneTimer = setTimeout(() => {
+      buttonEl.classList.remove('is-sync-done');
+    }, 680);
+  }
+}
+
+/**
+ * Attaches a seamless springy sliding pill indicator to any `.spring-pill-group`
+ * container (used by `.app-switcher` and Calendar `.view-tabs`).
+ */
+export function attachSpringPillSlider(container, itemSelector, activeClass) {
+  if (!container) return { sync: () => {}, moveTo: () => {} };
+  container.classList.add('spring-pill-group');
+  let indicator = container.querySelector('.spring-pill-indicator');
+  if (!indicator) {
+    indicator = el('span', { class: 'spring-pill-indicator', 'aria-hidden': 'true' });
+    container.prepend(indicator);
+  }
+
+  const moveTo = (targetEl, { instant = false } = {}) => {
+    if (!targetEl) return;
+    const prevTransition = indicator.style.transition;
+    if (instant) indicator.style.transition = 'none';
+    const left = targetEl.offsetLeft;
+    const width = targetEl.offsetWidth;
+    if (width > 0) {
+      indicator.style.width = `${width}px`;
+      indicator.style.transform = `translate3d(${left}px, 0, 0)`;
+      indicator.style.opacity = '1';
+    }
+    if (instant) {
+      void indicator.offsetWidth;
+      indicator.style.transition = prevTransition;
+    }
+  };
+
+  const sync = (instant = false) => {
+    const active = container.querySelector(`${itemSelector}.${activeClass}`);
+    if (active) moveTo(active, { instant });
+  };
+
+  requestAnimationFrame(() => sync(true));
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => sync(true));
+    ro.observe(container);
+  }
+  return { sync, moveTo };
+}
 
 export function showModal({ title, body, footer = [], onClose = null, wide = false }) {
   const close = () => {
@@ -118,6 +274,59 @@ export class ToastHost {
   }
 }
 
+const SIGN_IN_AGAIN_CODES = new Set(['SESSION_EXPIRED', 'MISSING_NIP44', 'INCOMPLETE_EXTENSION']);
+
+/**
+ * Restores the saved signer session and, instead of failing silently, tells the user why
+ * sync is off with a persistent notice offering Retry (or Sign in when retrying cannot help).
+ * The returned `restore()` resolves to whether a signer is connected.
+ */
+export function createSessionRestorer({ sessionStore, signerManager, appId, toast, logger = null, onRestored, onSignIn }) {
+  let running = null;
+  let dismissNotice = null;
+  const clearNotice = () => {
+    dismissNotice?.();
+    dismissNotice = null;
+  };
+  signerManager.onChange((state) => {
+    if (state.isConnected) clearNotice();
+  });
+
+  const attempt = async () => {
+    clearNotice();
+    try {
+      const restored = await restoreSavedSigner({
+        sessionStore,
+        signerManager,
+        perms: APP_MINIMAL_PERMS[appId] || APP_MINIMAL_PERMS.portal,
+      });
+      if (!restored) return false;
+      await onRestored(restored);
+      return true;
+    } catch (err) {
+      logger?.warn('signer', 'Saved signer session could not be restored', { code: err?.code || 'unknown' });
+      if (signerManager.getState().isConnected) return true;
+      const signInAgain = SIGN_IN_AGAIN_CODES.has(err?.code);
+      dismissNotice = toast.show(`Sync is off: ${err?.message || 'your signer could not be reached.'}`, {
+        tone: 'warn',
+        actionLabel: signInAgain ? 'Sign in' : 'Retry',
+        onAction: () => (signInAgain ? onSignIn() : restore()),
+        durationMs: 0,
+      });
+      return false;
+    }
+  };
+
+  const restore = () => {
+    if (signerManager.getState().isConnected) return Promise.resolve(true);
+    running ??= attempt().finally(() => {
+      running = null;
+    });
+    return running;
+  };
+  return { restore };
+}
+
 /**
  * Unified NIP-07 + NIP-46 Signer Connection Modal.
  * Strictly prohibits raw nsec/hex private key login.
@@ -127,6 +336,9 @@ export function openSignerModal({
   appName,
   signerManager,
   defaultBunkerRelays = ['wss://relay.nsec.app', 'wss://nos.lol'],
+  profileClientId = DEFAULT_PROFILE_CLIENT_ID,
+  customProfileTemplate = '',
+  onProfileClientChange = null,
   onConnected,
   onToast,
 }) {
@@ -134,11 +346,37 @@ export function openSignerModal({
   const perms = APP_MINIMAL_PERMS[appId] || APP_MINIMAL_PERMS.portal;
   const statusEl = el('div', { style: { fontSize: '0.88rem', color: 'var(--text-secondary)' } });
   let activeConnectFlow = null;
+  let chosenClientId = profileClientId || DEFAULT_PROFILE_CLIENT_ID;
+  let chosenCustomTpl = customProfileTemplate || '';
 
   const setStatus = (msg, isError = false) => {
     statusEl.textContent = msg;
     statusEl.style.color = isError ? 'var(--semantic-error)' : 'var(--text-secondary)';
   };
+
+  // Profile Webapp preference picker during setup
+  const clientSelect = el(
+    'select',
+    { class: 'select', 'aria-label': 'Preferred Nostr web client for profile links' },
+    ...NOSTR_PROFILE_CLIENTS.map((c) =>
+      el('option', { value: c.id, selected: c.id === chosenClientId }, c.label)
+    )
+  );
+  const customTplInput = el('input', {
+    type: 'url',
+    class: 'input',
+    value: chosenCustomTpl,
+    placeholder: 'https://your-client.example/p/{npub}',
+    style: { display: chosenClientId === 'custom' ? 'block' : 'none', marginTop: '6px' },
+  });
+  const notifyClientPref = () => {
+    chosenClientId = clientSelect.value;
+    chosenCustomTpl = customTplInput.value.trim();
+    customTplInput.style.display = chosenClientId === 'custom' ? 'block' : 'none';
+    onProfileClientChange?.({ profileClientId: chosenClientId, customProfileTemplate: chosenCustomTpl });
+  };
+  clientSelect.addEventListener('change', notifyClientPref);
+  customTplInput.addEventListener('input', notifyClientPref);
 
   // --- Tab 1: NIP-07 ---
   const nip07Badge = !caps.available
@@ -159,7 +397,15 @@ export function openSignerModal({
           const signer = new Nip07Signer();
           const pubkey = await signerManager.connect(signer);
           modal.close();
-          if (onConnected) await onConnected({ signerType: 'nip07', pubkeyHex: pubkey, nip46Session: null });
+          if (onConnected) {
+            await onConnected({
+              signerType: 'nip07',
+              pubkeyHex: pubkey,
+              nip46Session: null,
+              profileClientId: chosenClientId,
+              customProfileTemplate: chosenCustomTpl,
+            });
+          }
         } catch (err) {
           setStatus(err?.message || 'Extension login failed', true);
         }
@@ -209,6 +455,8 @@ export function openSignerModal({
               signerType: 'nip46',
               pubkeyHex: pubkey,
               nip46Session: signer.exportSession(),
+              profileClientId: chosenClientId,
+              customProfileTemplate: chosenCustomTpl,
             });
           }
         } catch (err) {
@@ -284,6 +532,8 @@ export function openSignerModal({
               signerType: 'nip46',
               pubkeyHex: pubkey,
               nip46Session: activeConnectFlow.signer.exportSession(),
+              profileClientId: chosenClientId,
+              customProfileTemplate: chosenCustomTpl,
             });
           }
         } catch (err) {
@@ -317,6 +567,13 @@ export function openSignerModal({
       bunkerInput,
       el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } }, bunkerBtn, startQrBtn),
       qrContainer
+    ),
+    el(
+      'section',
+      { class: 'surface-card', style: { padding: '14px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+      el('label', { class: 'field-label', style: { marginBottom: '2px' } }, '3. Preferred Nostr Webapp for Profile Links'),
+      clientSelect,
+      customTplInput
     ),
     statusEl
   );
@@ -369,26 +626,61 @@ export function mountAppShell({
     '☰'
   );
 
-  const appSwitcher = el(
-    'nav',
-    { class: 'app-switcher', 'aria-label': 'Echoes applications' },
-    el('a', { href: config.origins.portal, class: appId === 'portal' ? 'current' : '' }, 'Portal'),
-    el('a', { href: config.origins.calendar, class: appId === 'calendar' ? 'current' : '' }, 'Calendar'),
-    el('a', { href: config.origins.tasks, class: appId === 'tasks' ? 'current' : '' }, 'Tasks'),
-    el('a', { href: config.origins.notes, class: appId === 'notes' ? 'current' : '' }, 'Notes')
+  const appSwitcherLinks = [
+    { id: 'portal', label: 'Portal', href: config.origins.portal },
+    { id: 'calendar', label: 'Calendar', href: config.origins.calendar },
+    { id: 'tasks', label: 'Tasks', href: config.origins.tasks },
+    { id: 'notes', label: 'Notes', href: config.origins.notes },
+  ].map((item) =>
+    el(
+      'a',
+      {
+        href: item.href,
+        class: appId === item.id ? 'current' : '',
+        'data-app': item.id,
+      },
+      item.label
+    )
   );
 
-  const syncDot = el('span', { class: 'status-dot idle', 'aria-hidden': 'true' });
+  const appSwitcher = el(
+    'nav',
+    { class: 'app-switcher spring-pill-group', 'aria-label': 'Echoes applications' },
+    ...appSwitcherLinks
+  );
+  const switcherSlider = attachSpringPillSlider(appSwitcher, 'a', 'current');
+  const prefersReduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+
+  for (const linkEl of appSwitcherLinks) {
+    linkEl.addEventListener('click', (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      if (linkEl.classList.contains('current')) {
+        e.preventDefault();
+        return;
+      }
+      if (prefersReduced) return;
+      e.preventDefault();
+      for (const a of appSwitcherLinks) a.classList.toggle('current', a === linkEl);
+      switcherSlider.moveTo(linkEl);
+      setTimeout(() => {
+        window.location.href = linkEl.href;
+      }, 220);
+    });
+  }
+
+  const syncIcon = createMorphSyncIcon();
   const syncText = el('span', null, 'Local');
   const syncPill = el(
     'button',
     {
       type: 'button',
-      class: 'sync-pill',
+      class: 'sync-pill sync-morph-btn',
       title: 'Synchronize with configured Nostr relays',
       onClick: () => onSyncClick?.(),
     },
-    syncDot,
+    syncIcon,
     syncText
   );
 
@@ -442,9 +734,9 @@ export function mountAppShell({
         { href: config.origins.portal, class: 'brand-lockup' },
         el('img', { src: iconSrc, alt: '', class: 'brand-icon', width: 32, height: 32 }),
         el('span', null, appName)
-      ),
-      appSwitcher
+      )
     ),
+    el('div', { class: 'topbar-center' }, appSwitcher),
     el('div', { class: 'topbar-right' }, syncPill, cmdBtn, settingsBtn, accountBtn)
   );
 
@@ -499,22 +791,22 @@ export function mountAppShell({
     },
     updateSyncStatus({ running, pendingCount, lastError, isConnected, relayCount }) {
       if (running) {
-        syncDot.className = 'status-dot warn';
+        setSyncButtonVisualState(syncPill, 'syncing');
         syncText.textContent = 'Syncing…';
       } else if (lastError) {
-        syncDot.className = 'status-dot err';
+        setSyncButtonVisualState(syncPill, 'error');
         syncText.textContent = pendingCount ? `Error (${pendingCount})` : 'Sync error';
       } else if (!isConnected) {
-        syncDot.className = 'status-dot idle';
+        setSyncButtonVisualState(syncPill, 'idle');
         syncText.textContent = 'Local only';
       } else if (relayCount === 0) {
-        syncDot.className = 'status-dot warn';
+        setSyncButtonVisualState(syncPill, 'idle');
         syncText.textContent = 'No relays';
       } else if (pendingCount > 0) {
-        syncDot.className = 'status-dot warn';
+        setSyncButtonVisualState(syncPill, 'idle');
         syncText.textContent = `Queued (${pendingCount})`;
       } else {
-        syncDot.className = 'status-dot ok';
+        setSyncButtonVisualState(syncPill, 'idle');
         syncText.textContent = 'Synced';
       }
     },
@@ -601,6 +893,9 @@ export function openAccountMenuModal({
   profile,
   storageLocked,
   encryptionEnabled,
+  profileClientId = DEFAULT_PROFILE_CLIENT_ID,
+  customProfileTemplate = '',
+  onProfileClientChange = null,
   onSignIn,
   onSwitchAccount,
   onLockWorkspace,
@@ -610,19 +905,71 @@ export function openAccountMenuModal({
   const npub = signerState.pubkeyHex ? npubEncode(signerState.pubkeyHex) : null;
   const label = sanitizeDisplayLabel(profile?.label || '') || (npub ? truncatePubkey(npub, 12, 6) : 'Offline local workspace');
 
+  let curClientId = profileClientId || DEFAULT_PROFILE_CLIENT_ID;
+  let curCustomTpl = customProfileTemplate || '';
+
+  const visitLink = npub
+    ? el(
+        'a',
+        {
+          href: buildProfileUrl(curClientId, npub, curCustomTpl) || `https://firewisp.de/p/${signerState.pubkeyHex}`,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          class: 'btn btn-primary',
+        },
+        'Visit Profile ↗'
+      )
+    : null;
+
+  const clientSelect = el(
+    'select',
+    { class: 'select', 'aria-label': 'Open profile with Nostr webapp' },
+    ...NOSTR_PROFILE_CLIENTS.map((c) =>
+      el('option', { value: c.id, selected: c.id === curClientId }, c.label)
+    )
+  );
+  const customInput = el('input', {
+    type: 'url',
+    class: 'input',
+    value: curCustomTpl,
+    placeholder: 'https://client.example/p/{npub}',
+    style: { display: curClientId === 'custom' ? 'block' : 'none', marginTop: '6px' },
+  });
+
+  const updateProfileClient = () => {
+    curClientId = clientSelect.value;
+    curCustomTpl = customInput.value.trim();
+    customInput.style.display = curClientId === 'custom' ? 'block' : 'none';
+    if (visitLink && npub) {
+      const nextUrl = buildProfileUrl(curClientId, npub, curCustomTpl);
+      if (nextUrl) visitLink.href = nextUrl;
+    }
+    onProfileClientChange?.({ profileClientId: curClientId, customProfileTemplate: curCustomTpl });
+  };
+  clientSelect.addEventListener('change', updateProfileClient);
+  customInput.addEventListener('input', updateProfileClient);
+
   const body = el(
     'div',
     { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
     el(
       'div',
-      { class: 'surface-card', style: { padding: '14px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+      { class: 'surface-card', style: { padding: '14px', display: 'flex', flexDirection: 'column', gap: '8px' } },
       el('strong', null, label),
       npub
         ? el('code', { style: { fontSize: '0.78rem', wordBreak: 'break-all', color: 'var(--text-muted)' } }, npub)
         : el('div', { style: { fontSize: '0.84rem', color: 'var(--text-muted)' } }, 'Not signed in — data is stored locally in this browser origin.'),
       signerState.signerType
         ? el('div', { class: 'chip', style: { alignSelf: 'flex-start' } }, `Signer: ${signerState.signerType.toUpperCase()} (${signerState.status})`)
-        : null
+        : null,
+      visitLink
+    ),
+    el(
+      'div',
+      { class: 'surface-card', style: { padding: '12px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+      el('label', { class: 'field-label', style: { marginBottom: '2px' } }, 'Open profile links with'),
+      clientSelect,
+      customInput
     ),
     el(
       'div',

@@ -38,27 +38,26 @@
 }
 
 .view-tabs {
-  display: inline-flex;
-  background: var(--surface-pressed);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-pill);
-  padding: 3px;
-  gap: 2px;
+  --pill-active-bg: var(--app-accent, var(--accent-primary));
 }
 
 .view-tabs button {
+  position: relative;
+  z-index: 1;
   min-height: 34px;
-  padding: 4px 12px;
+  padding: 4px 14px;
   border-radius: var(--radius-pill);
   border: none;
   background: transparent;
   color: var(--text-secondary);
   font-weight: 600;
   font-size: 0.84rem;
+  transition: color 200ms ease, transform 200ms var(--motion-spring, ease);
 }
+.view-tabs button:hover { color: var(--text-primary); }
+.view-tabs button:active { transform: scale(0.95); }
 
 .view-tabs button.active {
-  background: var(--app-accent, var(--accent-primary));
   color: var(--app-on-accent, var(--on-accent));
 }
 

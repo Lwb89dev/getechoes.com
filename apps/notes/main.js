@@ -5,14 +5,15 @@ import {
   DiagnosticsLogger,
   I18n,
   SUPPORTED_LOCALES,
+  DEFAULT_PROFILE_CLIENT_ID,
   normalizeSecureRelayUrl,
   sanitizeRelayList,
   isHex64,
   truncatePubkey,
 } from './packages/echoes_core/index.js';
 import { npubEncode, npubDecode } from './packages/echoes_crypto/index.js';
-import { RelayPool, fetchProfile, resolveNip05 } from './packages/echoes_nostr/index.js';
-import { SignerManager, Nip07Signer, Nip46Signer, APP_MINIMAL_PERMS } from './packages/echoes_signer/index.js';
+import { RelayPool, fetchProfile, fetchNip65Relays, resolveNip05 } from './packages/echoes_nostr/index.js';
+import { SignerManager } from './packages/echoes_signer/index.js';
 import {
   AccountStorage,
   OriginSessionStore,
@@ -29,6 +30,7 @@ import {
   openCommandPalette,
   showModal,
   ToastHost,
+  createSessionRestorer,
 } from './packages/echoes_design/index.js';
 import { PwaManager, ShortcutRegistry } from './packages/echoes_platform/index.js';
 import {
@@ -62,6 +64,7 @@ class NotesApp {
     this.attachmentService = null;
     this.syncService = null;
     this.syncEngine = null;
+    this.sessionRestorer = null;
     this.shell = null;
     this.pwa = null;
 
@@ -91,6 +94,8 @@ class NotesApp {
         relays: [...DEFAULT_NOTES_RELAYS],
         autoSyncOnSave: true,
         uploadProvider: BUILT_IN_UPLOAD_PROVIDERS[0],
+        profileClientId: DEFAULT_PROFILE_CLIENT_ID,
+        customProfileTemplate: '',
       },
     };
   }
@@ -100,6 +105,8 @@ class NotesApp {
     this.sessionStore = await new OriginSessionStore(APP_ID).open();
     this.state.settings.theme = (await this.sessionStore.getPreference('theme', 'dark')) || 'dark';
     this.state.settings.locale = (await this.sessionStore.getPreference('locale', 'system')) || 'system';
+    this.state.settings.profileClientId = (await this.sessionStore.getPreference('profileClientId', DEFAULT_PROFILE_CLIENT_ID)) || DEFAULT_PROFILE_CLIENT_ID;
+    this.state.settings.customProfileTemplate = (await this.sessionStore.getPreference('customProfileTemplate', '')) || '';
     this.applyTheme();
     await this.i18n.init(this.state.settings.locale);
 
@@ -125,13 +132,25 @@ class NotesApp {
     const savedSession = await this.sessionStore.getSession();
     await this.openAccountWorkspace(savedSession?.pubkeyHex || null);
 
-    if (savedSession?.signerType === 'nip46' && savedSession.nip46Session) {
-      this.reconnectSavedNip46(savedSession.nip46Session).catch(() => {});
-    } else if (savedSession?.signerType === 'nip07') {
-      this.reconnectSavedNip07(savedSession.pubkeyHex).catch(() => {});
-    }
+    this.sessionRestorer = createSessionRestorer({
+      sessionStore: this.sessionStore,
+      signerManager: this.signerManager,
+      appId: APP_ID,
+      toast: this.toast,
+      logger: this.logger,
+      onSignIn: () => this.openSignIn(),
+      onRestored: async ({ pubkeyHex, accountChanged }) => {
+        if (accountChanged) await this.openAccountWorkspace(pubkeyHex);
+        this.refreshProfile(pubkeyHex);
+        this.discoverUserRelaysAndSync(pubkeyHex, false).catch(() => {});
+      },
+    });
+    this.sessionRestorer.restore();
 
-    window.addEventListener('online', () => this.syncNow(false).catch(() => {}));
+    window.addEventListener('online', () => {
+      if (this.signerManager.getState().isConnected) this.syncNow(false).catch(() => {});
+      else this.sessionRestorer.restore();
+    });
     window.addEventListener('beforeunload', (e) => {
       if (this.state.dirtyDraft) {
         e.preventDefault();
@@ -227,8 +246,9 @@ class NotesApp {
       signerManager: this.signerManager,
       logger: this.logger,
       onStatusChange: () => this.updateChromeState(),
-      pullRemote: async (relays) => {
-        const res = await this.syncService.pullRemote(relays);
+      onPullProgress: () => this.showPulledNotes(),
+      pullRemote: async (relays, opts) => {
+        const res = await this.syncService.pullRemote(relays, opts);
         if (res.mergedCount > 0 && !this.state.dirtyDraft) await this.reloadNotes();
         return res;
       },
@@ -253,27 +273,16 @@ class NotesApp {
     this.updateChromeState();
   }
 
-  async reconnectSavedNip07(expectedPubkey) {
-    const pub = await this.signerManager.connect(new Nip07Signer());
-    if (pub !== expectedPubkey) {
-      await this.sessionStore.setSession({ signerType: 'nip07', pubkeyHex: pub });
-      await this.openAccountWorkspace(pub);
-    }
-    this.refreshProfile(pub);
-    this.syncNow(false).catch(() => {});
-  }
-
-  async reconnectSavedNip46(nip46Session) {
-    const signer = new Nip46Signer({
-      session: nip46Session,
-      perms: APP_MINIMAL_PERMS.notes,
-      onSessionUpdate: (s) => {
-        this.sessionStore.setSession({ signerType: 'nip46', pubkeyHex: s.userPubHex, nip46Session: s });
-      },
-    });
-    const pub = await this.signerManager.connect(signer);
-    this.refreshProfile(pub);
-    this.syncNow(false).catch(() => {});
+  async discoverUserRelaysAndSync(pubkeyHex, userInitiated = false) {
+    try {
+      const nip65 = await fetchNip65Relays(this.relayPool, pubkeyHex, this.state.settings.relays);
+      if (nip65.length > 0) {
+        this.state.settings.relays = sanitizeRelayList([...this.state.settings.relays, ...nip65], 12);
+        await this.storage.setKv('settings', this.state.settings);
+        this.updateChromeState();
+      }
+    } catch { /* non-fatal */ }
+    await this.syncNow(userInitiated);
   }
 
   async refreshProfile(pubkeyHex) {
@@ -293,6 +302,18 @@ class NotesApp {
       this.render();
       return;
     }
+    await this.loadNotesFromStorage();
+    this.render();
+  }
+
+  /** Shows notes merged so far, but never re-renders an open note under the user. */
+  async showPulledNotes() {
+    if (this.storage.isLocked() || this.state.dirtyDraft || this.state.activeNoteId) return;
+    await this.loadNotesFromStorage();
+    if (!this.state.activeNoteId) this.renderWorkspace();
+  }
+
+  async loadNotesFromStorage() {
     const all = await this.storage.getAllRecords();
     const orderIdx = new Map(this.state.noteOrder.map((id, i) => [id, i]));
     this.state.notes = all.sort((a, b) => {
@@ -304,7 +325,6 @@ class NotesApp {
       if (oa !== ob) return oa - ob;
       return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
     });
-    this.render();
   }
 
   updateChromeState() {
@@ -601,7 +621,7 @@ class NotesApp {
       {
         class: `note-card surface-card ${isActive ? 'active' : ''}`,
         draggable: this.state.searchQuery ? 'false' : 'true',
-        style: style ? { background: style.background, color: style.color } : null,
+        style: style ? { background: style.background, color: style.color, borderColor: style.borderColor } : null,
         onClick: () => {
           this.state.activeNoteId = note.id;
           this.state.editorMode = note.isChecklist ? 'edit' : 'preview';
@@ -993,7 +1013,7 @@ class NotesApp {
       'article',
       {
         class: 'editor-pane surface-card',
-        style: style ? { background: style.background, color: style.color } : null,
+        style: style ? { background: style.background, color: style.color, borderColor: style.borderColor } : null,
       },
       toolbar,
       conflictBanner,
@@ -1112,18 +1132,29 @@ class NotesApp {
     });
   }
 
+  async saveProfileClientPref({ profileClientId, customProfileTemplate }) {
+    this.state.settings.profileClientId = profileClientId;
+    this.state.settings.customProfileTemplate = customProfileTemplate;
+    await this.sessionStore.setPreference('profileClientId', profileClientId);
+    await this.sessionStore.setPreference('customProfileTemplate', customProfileTemplate);
+    if (this.storage) await this.storage.setKv('settings', this.state.settings);
+  }
+
   openSignIn() {
     openSignerModal({
       appId: APP_ID,
       appName: APP_NAME,
       signerManager: this.signerManager,
+      profileClientId: this.state.settings.profileClientId,
+      customProfileTemplate: this.state.settings.customProfileTemplate,
+      onProfileClientChange: (pref) => this.saveProfileClientPref(pref),
       onToast: (m, o) => this.toast.show(m, o),
-      onConnected: async ({ signerType, pubkeyHex, nip46Session }) => {
+      onConnected: async ({ signerType, pubkeyHex, nip46Session, profileClientId, customProfileTemplate }) => {
+        if (profileClientId) await this.saveProfileClientPref({ profileClientId, customProfileTemplate });
         await this.sessionStore.setSession({ signerType, pubkeyHex, nip46Session });
         await this.openAccountWorkspace(pubkeyHex);
         this.refreshProfile(pubkeyHex);
-        this.syncNow(false).catch(() => {});
-        this.toast.show('Signed in via Nostr signer.', { tone: 'success' });
+        await this.discoverUserRelaysAndSync(pubkeyHex, true);
       },
     });
   }
@@ -1136,6 +1167,9 @@ class NotesApp {
       profile: this.state.profile,
       storageLocked: this.storage.isLocked(),
       encryptionEnabled: this.storage.encryptionEnabled,
+      profileClientId: this.state.settings.profileClientId,
+      customProfileTemplate: this.state.settings.customProfileTemplate,
+      onProfileClientChange: (pref) => this.saveProfileClientPref(pref),
       onSignIn: () => this.openSignIn(),
       onSwitchAccount: () => this.openSignIn(),
       onLockWorkspace: () => { this.storage.lock(); this.render(); },

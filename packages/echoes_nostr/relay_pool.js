@@ -15,9 +15,12 @@ import { randomBytes, bytesToHex } from '../echoes_core/ids.js';
 
 export const DEFAULT_EOSE_TIMEOUT_MS = 10_000;
 export const DEFAULT_PUBLISH_TIMEOUT_MS = 10_000;
-export const DEFAULT_MAX_RELAYS = 16;
-export const DEFAULT_MAX_BUFFERED_EVENTS = 2000;
+export const DEFAULT_MAX_RELAYS = 48;
+export const DEFAULT_MAX_BUFFERED_EVENTS = 2500;
 export const DEFAULT_MAX_AGGREGATE_CHARS = 16 * 1024 * 1024;
+export const DEFAULT_MAX_PAGES = 40;
+export const DEFAULT_MAX_RAW_EVENTS_PER_RELAY = 20_000;
+export const DEFAULT_PAGINATION_DEADLINE_MS = 45_000;
 
 class RelayConnection {
   constructor(url, { WebSocketImpl = globalThis.WebSocket, onHealthChange = null } = {}) {
@@ -123,6 +126,13 @@ class RelayConnection {
           reject(new Error(`Relay closed during connect: ${this.url}`));
         }
         this.ws = null;
+        // Notify one-shot fetch subscriptions that this relay dropped
+        for (const [subId, sub] of [...this.subscriptions.entries()]) {
+          if (sub.onClosed) {
+            this.subscriptions.delete(subId);
+            sub.onClosed(this.url, 'disconnected');
+          }
+        }
         // Reject pending OK waiters
         for (const [evId, waiter] of this.pendingOk.entries()) {
           clearTimeout(waiter.timer);
@@ -154,6 +164,12 @@ class RelayConnection {
         } else if (type === 'EOSE' && typeof msg[1] === 'string') {
           const sub = this.subscriptions.get(msg[1]);
           if (sub && sub.onEose) sub.onEose(this.url);
+        } else if (type === 'CLOSED' && typeof msg[1] === 'string') {
+          const sub = this.subscriptions.get(msg[1]);
+          if (sub) {
+            this.subscriptions.delete(msg[1]);
+            if (sub.onClosed) sub.onClosed(this.url, typeof msg[2] === 'string' ? msg[2] : '');
+          }
         } else if (type === 'OK' && msg.length >= 3) {
           const evId = msg[1];
           const accepted = Boolean(msg[2]);
@@ -223,8 +239,8 @@ class RelayConnection {
     });
   }
 
-  subscribe(subId, filters, { onEvent, onEose }) {
-    this.subscriptions.set(subId, { filters, onEvent, onEose });
+  subscribe(subId, filters, { onEvent, onEose, onClosed = null }) {
+    this.subscriptions.set(subId, { filters, onEvent, onEose, onClosed });
     if (this.ws && this.ws.readyState === 1) {
       this._rawSend(['REQ', subId, ...filters]);
     } else {
@@ -365,6 +381,9 @@ export class RelayPool {
   /**
    * Bounded one-shot REQ across explicit `relays`, resolving when every relay
    * sends EOSE (or disconnects/times out). Enforces event count and total byte caps.
+   * Relays silently cap a single REQ (commonly 500 events): use `fetchAllEvents`
+   * when the complete history is needed.
+   * `accept(event)` may return false to discard an event before it is buffered.
    */
   async fetchEvents(
     relays,
@@ -373,11 +392,12 @@ export class RelayPool {
       timeoutMs = DEFAULT_EOSE_TIMEOUT_MS,
       maxEvents = DEFAULT_MAX_BUFFERED_EVENTS,
       maxAggregateChars = DEFAULT_MAX_AGGREGATE_CHARS,
+      accept = null,
     } = {}
   ) {
     const targets = [...new Set(relays.map(normalizeSecureRelayUrl).filter(Boolean))];
     if (targets.length === 0) {
-      return { events: [], eoseRelays: [], timedOutRelays: [], allEose: true };
+      return { events: [], eoseRelays: [], closedRelays: [], timedOutRelays: [], perRelayStats: {}, allEose: true };
     }
 
     const filterList = Array.isArray(filters) ? filters : [filters];
@@ -386,7 +406,11 @@ export class RelayPool {
     const seenIds = new Set();
     let aggregateChars = 0;
     const eoseSet = new Set();
+    const closedSet = new Set();
     const doneSet = new Set();
+    const perRelayStats = Object.fromEntries(
+      targets.map((u) => [u, { status: 'pending', eventCount: 0, reason: null }])
+    );
 
     return new Promise((resolve) => {
       let finished = false;
@@ -397,12 +421,20 @@ export class RelayPool {
         finished = true;
         clearTimeout(timer);
         for (const c of conns) c.unsubscribe(subId);
+        for (const u of targets) {
+          if (perRelayStats[u].status === 'pending') {
+            perRelayStats[u].status = 'timeout';
+          }
+        }
         const eoseRelays = [...eoseSet];
-        const timedOutRelays = targets.filter((u) => !eoseSet.has(u));
+        const closedRelays = [...closedSet];
+        const timedOutRelays = targets.filter((u) => !eoseSet.has(u) && !closedSet.has(u));
         resolve({
           events,
           eoseRelays,
+          closedRelays,
           timedOutRelays,
+          perRelayStats,
           allEose: eoseRelays.length === targets.length,
         });
       };
@@ -413,7 +445,9 @@ export class RelayPool {
         let conn;
         try {
           conn = this._getOrCreate(url);
-        } catch {
+        } catch (err) {
+          perRelayStats[url].status = 'error';
+          perRelayStats[url].reason = err?.message || 'pool_limit';
           doneSet.add(url);
           continue;
         }
@@ -425,7 +459,9 @@ export class RelayPool {
             conn.subscribe(subId, filterList, {
               onEvent: (ev) => {
                 if (finished || !ev || typeof ev.id !== 'string') return;
+                perRelayStats[url].eventCount += 1;
                 if (seenIds.has(ev.id)) return;
+                if (accept && !accept(ev)) return;
                 if (events.length >= maxEvents) return;
                 const size = typeof ev.content === 'string' ? ev.content.length : 0;
                 if (aggregateChars + size > maxAggregateChars) return;
@@ -434,14 +470,24 @@ export class RelayPool {
                 events.push(ev);
               },
               onEose: () => {
+                perRelayStats[url].status = 'eose';
                 eoseSet.add(url);
                 doneSet.add(url);
                 conn.unsubscribe(subId);
                 if (doneSet.size === targets.length) finalize();
               },
+              onClosed: (_u, reason) => {
+                perRelayStats[url].status = 'closed';
+                perRelayStats[url].reason = reason || null;
+                closedSet.add(url);
+                doneSet.add(url);
+                if (doneSet.size === targets.length) finalize();
+              },
             });
           })
-          .catch(() => {
+          .catch((err) => {
+            perRelayStats[url].status = 'error';
+            perRelayStats[url].reason = err?.message || 'connect_failed';
             doneSet.add(url);
             if (doneSet.size === targets.length) finalize();
           });
@@ -449,6 +495,162 @@ export class RelayPool {
 
       if (doneSet.size === targets.length) finalize();
     });
+  }
+
+  /**
+   * Fetches the complete result set of a single `filter` by paging each relay
+   * independently backwards in time with `until`, because relays cap how many
+   * events one REQ returns without signalling the truncation.
+   *
+   * - `keep(event)` selects which events are buffered; the rest only move the cursor.
+   * - A relay that answers its first page but fails later is listed in
+   *   `incompleteRelays`; events already received from it are still returned.
+   * - `truncated` is true when a local safety bound stopped the fetch early.
+   */
+  async fetchAllEvents(
+    relays,
+    filter,
+    {
+      timeoutMs = DEFAULT_EOSE_TIMEOUT_MS,
+      deadlineMs = DEFAULT_PAGINATION_DEADLINE_MS,
+      maxEvents = DEFAULT_MAX_BUFFERED_EVENTS,
+      maxAggregateChars = DEFAULT_MAX_AGGREGATE_CHARS,
+      maxPages = DEFAULT_MAX_PAGES,
+      maxRawEventsPerRelay = DEFAULT_MAX_RAW_EVENTS_PER_RELAY,
+      keep = null,
+    } = {}
+  ) {
+    const targets = [...new Set(relays.map(normalizeSecureRelayUrl).filter(Boolean))];
+    const deadline = Date.now() + deadlineMs;
+    const events = [];
+    const keptIds = new Set();
+    const rawIds = new Set();
+    let aggregateChars = 0;
+    let truncated = false;
+    const perRelayStats = {};
+    const eoseRelays = [];
+    const closedRelays = [];
+    const timedOutRelays = [];
+    const incompleteRelays = [];
+
+    const matches = (ev, until) =>
+      Number.isInteger(ev.created_at) &&
+      (until === null || ev.created_at <= until) &&
+      (!filter.kinds || filter.kinds.includes(ev.kind)) &&
+      (!filter.authors || filter.authors.includes(ev.pubkey));
+
+    const fetchRelay = async (url) => {
+      const relayIds = new Set();
+      let until = Number.isInteger(filter.until) ? filter.until : null;
+      let largestPage = 0;
+      let firstStat = null;
+      let failure = null;
+      let complete = false;
+
+      for (let page = 0; page < maxPages; page++) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          failure = 'deadline';
+          break;
+        }
+        const pageIds = new Set();
+        let fresh = 0;
+        let oldest = null;
+        let overLimit = false;
+        const res = await this.fetchEvents(
+          [url],
+          [until === null ? filter : { ...filter, until }],
+          {
+            timeoutMs: Math.min(timeoutMs, remainingMs),
+            accept: (ev) => {
+              // Relay output is untrusted: only matching events may move the cursor
+              if (!matches(ev, until) || pageIds.has(ev.id)) return false;
+              if (!relayIds.has(ev.id)) {
+                if (relayIds.size >= maxRawEventsPerRelay) {
+                  overLimit = true;
+                  return false;
+                }
+                relayIds.add(ev.id);
+                fresh++;
+              }
+              pageIds.add(ev.id);
+              if (oldest === null || ev.created_at < oldest) oldest = ev.created_at;
+              rawIds.add(ev.id);
+              if (keptIds.has(ev.id) || (keep && !keep(ev))) return false;
+              const size = typeof ev.content === 'string' ? ev.content.length : 0;
+              if (events.length >= maxEvents || aggregateChars + size > maxAggregateChars) {
+                truncated = true;
+                return false;
+              }
+              keptIds.add(ev.id);
+              aggregateChars += size;
+              events.push(ev);
+              return false; // Already buffered above, across pages and relays
+            },
+          }
+        );
+        const stat = res.perRelayStats[url];
+        if (page === 0) firstStat = stat;
+        if (stat.status !== 'eose') {
+          failure = stat.reason || stat.status;
+          break;
+        }
+        if (overLimit) {
+          truncated = true;
+          failure = 'event_limit';
+          break;
+        }
+        if (pageIds.size === 0) {
+          complete = true;
+          break;
+        }
+        if (fresh === 0) {
+          // Only already-seen events at the cursor. A page smaller than one this relay
+          // sent before was not capped, so nothing older is left.
+          if (pageIds.size < largestPage) {
+            complete = true;
+            break;
+          }
+          until = oldest - 1;
+          if (until < 0) {
+            complete = true;
+            break;
+          }
+        } else {
+          until = oldest; // Inclusive: more events may share the oldest second
+        }
+        largestPage = Math.max(largestPage, pageIds.size);
+      }
+
+      const status = firstStat?.status || 'timeout';
+      if (status === 'eose') {
+        eoseRelays.push(url);
+        if (!complete) incompleteRelays.push(url);
+      } else if (status === 'closed') {
+        closedRelays.push(url);
+      } else {
+        timedOutRelays.push(url);
+      }
+      perRelayStats[url] = {
+        status,
+        eventCount: relayIds.size,
+        reason: complete ? null : failure || 'page_limit',
+      };
+    };
+
+    await Promise.all(targets.map(fetchRelay));
+
+    return {
+      events,
+      rawCount: rawIds.size,
+      eoseRelays,
+      closedRelays,
+      timedOutRelays,
+      incompleteRelays,
+      truncated,
+      perRelayStats,
+      allEose: eoseRelays.length === targets.length && incompleteRelays.length === 0,
+    };
   }
 
   /**

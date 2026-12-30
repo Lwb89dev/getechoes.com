@@ -30,7 +30,7 @@ const APP_MAP = {
   calendar: { upstream: 'astraea', packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_storage', 'echoes_sync', 'echoes_design', 'echoes_platform'], integrations: ['astraea'] },
   tasks: { upstream: 'kairos', packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_storage', 'echoes_sync', 'echoes_design', 'echoes_platform'], integrations: ['kairos'] },
   notes: { upstream: 'echoes', packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_storage', 'echoes_sync', 'echoes_design', 'echoes_platform'], integrations: ['echoes'] },
-  portal: { upstream: null, packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_design'], integrations: ['astraea', 'kairos', 'echoes'] },
+  portal: { upstream: null, packages: ['echoes_core', 'echoes_crypto', 'echoes_nostr', 'echoes_signer', 'echoes_storage', 'echoes_design'], integrations: ['astraea', 'kairos', 'echoes'] },
 };
 
 function ensureDir(dir) {
@@ -49,7 +49,9 @@ function copyDir(src, dest) {
 
 function syncUpstreamIcons() {
   ensureDir(ASSETS_ICONS);
+  const brandRepoSrc = path.join(ASSETS_ICONS, 'echoes-brand-source.jpg');
   const sources = [
+    ['echoes', brandRepoSrc],
     ['calendar', path.join(ROOT, 'upstream/astraea/assets/icon/icon.png')],
     ['tasks', path.join(ROOT, 'upstream/kairos/assets/icon/icon.png')],
     ['notes', path.join(ROOT, 'upstream/echoes/assets/icon/icon.png')],
@@ -124,8 +126,8 @@ function buildApp(appId, runtimeConfig) {
   const iconsDest = path.join(outApp, 'icons');
   ensureDir(iconsDest);
   if (appId === 'portal') {
-    for (const name of ['calendar', 'tasks', 'notes']) {
-      for (const suffix of ['192', '512']) {
+    for (const name of ['echoes', 'calendar', 'tasks', 'notes']) {
+      for (const suffix of ['192', '512', 'maskable-512']) {
         const src = path.join(ASSETS_ICONS, `${name}-${suffix}.png`);
         if (fs.existsSync(src)) fs.copyFileSync(src, path.join(iconsDest, `${name}-${suffix}.png`));
       }

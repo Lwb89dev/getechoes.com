@@ -18,8 +18,10 @@
 import {
   getDTag,
   isAuthenticNostrEvent,
+  looksLikeNip44Payload,
   selectNewestPerCoordinate,
 } from '../../packages/echoes_nostr/event.js';
+import { PullIndex } from '../../packages/echoes_storage/pull_index.js';
 import {
   NOTE_EVENT_KIND,
   NOTE_DELETION_KIND,
@@ -33,6 +35,14 @@ import {
   noteFromJson,
   noteToShareJson,
 } from './model.js';
+
+const PULL_INDEX_KEY = 'notes_pull_index';
+const MAX_OWN_NOTES = 5000;
+// Anyone can address events to the user, so inbound shares stay tightly bounded
+const MAX_INBOUND_SHARES = 500;
+const MAX_NOTES_AGGREGATE_CHARS = 48 * 1024 * 1024;
+const FOREIGN_DTAG_PREFIXES = ['epochs:', 'astraea-invite:', 'checkmarks:'];
+const SHARE_DTAG_RE = /^[0-9a-f]{64}$/;
 
 export class NotesSyncService {
   constructor({ storage, relayPool, signerManager, attachmentService, logger, isNoteBeingEdited = () => false, onConflict = null }) {
@@ -210,34 +220,60 @@ export class NotesSyncService {
     await this.relayPool.publishEvent(relays, signed, { mode: 'any' });
   }
 
-  async pullRemote(relays) {
+  /** `onProgress()` is called after every merged note. */
+  async pullRemote(relays, { onProgress = null } = {}) {
     const pubkey = this.signerManager.getState().pubkeyHex;
     if (!pubkey) return { mergedCount: 0 };
 
     const deletedIds = new Set((await this.storage.getKv('deleted_note_ids', [])) || []);
     const abandonedShares = new Set((await this.storage.getKv('abandoned_shares', [])) || []);
 
-    const { events: ownRaw } = await this.relayPool.fetchEvents(
-      relays,
-      [
+    const [ownRes, shareRes] = await Promise.all([
+      this.relayPool.fetchAllEvents(
+        relays,
         { kinds: [NOTE_EVENT_KIND], authors: [pubkey] },
-        { kinds: [NOTE_EVENT_KIND], '#p': [pubkey], limit: 500 },
-      ],
-      { timeoutMs: 12_000, maxEvents: 2500 }
-    );
+        {
+          timeoutMs: 12_000,
+          // Several relays may each hold a different version of the same note
+          maxEvents: MAX_OWN_NOTES * 2,
+          maxAggregateChars: MAX_NOTES_AGGREGATE_CHARS,
+          keep: (ev) => {
+            const d = getDTag(ev);
+            return d != null && !FOREIGN_DTAG_PREFIXES.some((prefix) => d.startsWith(prefix));
+          },
+        }
+      ),
+      this.relayPool.fetchAllEvents(
+        relays,
+        { kinds: [NOTE_EVENT_KIND], '#p': [pubkey] },
+        {
+          timeoutMs: 12_000,
+          maxEvents: MAX_INBOUND_SHARES * 4,
+          maxRawEventsPerRelay: 5000,
+          keep: (ev) =>
+            ev.pubkey !== pubkey &&
+            SHARE_DTAG_RE.test(getDTag(ev) || '') &&
+            ev.tags.some((t) => t[0] === 'p' && t[1] === pubkey),
+        }
+      ),
+    ]);
+    const truncated = ownRes.truncated || shareRes.truncated;
+    const incompleteRelays = [...new Set([...ownRes.incompleteRelays, ...shareRes.incompleteRelays])];
+    if (truncated || incompleteRelays.length > 0) {
+      this.logger?.warn('notes-sync', 'Partial remote history', { truncated, incompleteRelays: incompleteRelays.length });
+    }
 
+    const pullIndex = await PullIndex.load(this.storage, PULL_INDEX_KEY);
     let mergedCount = 0;
 
     // 1. Own self-encrypted notes (`d` tag is NOT epochs: and NOT astraea-invite: and NOT a 64-hex share hash)
-    const ownCoords = selectNewestPerCoordinate(
-      ownRaw.filter((e) => e.pubkey === pubkey),
-      { maxCoordinates: 1024 }
-    );
+    const ownCoords = selectNewestPerCoordinate(ownRes.events, { maxCoordinates: MAX_OWN_NOTES });
 
     for (const ev of ownCoords.values()) {
       const d = getDTag(ev) || '';
-      if (d.startsWith('epochs:') || d.startsWith('astraea-invite:') || d.startsWith('checkmarks:')) continue;
       if (ev.tags.some((t) => t[0] === 'p')) continue; // Skip outbound share copies authored by self
+      if (deletedIds.has(d) || !looksLikeNip44Payload(ev.content)) continue;
+      if (await pullIndex.findUnchanged(`own:${d}`, ev.id)) continue;
       if (
         !(await isAuthenticNostrEvent(ev, {
           expectedPubkey: pubkey,
@@ -253,7 +289,6 @@ export class NotesSyncService {
         const plain = await this.signerManager.nip44Decrypt(pubkey, ev.content);
         const incoming = noteFromJson(JSON.parse(plain));
         if (incoming.id !== d) continue;
-        if (deletedIds.has(incoming.id)) continue;
 
         const diffMs = Math.abs(Date.parse(incoming.updatedAt) - ev.created_at * 1000);
         if (diffMs > TIMESTAMP_MATCH_TOLERANCE_MS) continue;
@@ -265,21 +300,24 @@ export class NotesSyncService {
         if (!existing || Date.parse(incoming.updatedAt) > Date.parse(existing.updatedAt)) {
           if (existing && this.isNoteBeingEdited(incoming.id)) {
             this.onConflict?.(existing, incoming);
-          } else {
-            await this.storage.putRecord(incoming.id, incoming);
-            mergedCount++;
+            continue;
           }
+          await this.storage.putRecord(incoming.id, incoming);
+          mergedCount++;
+          onProgress?.({ mergedCount });
         }
+        await pullIndex.remember(`own:${d}`, ev.id, incoming);
       } catch {
         // Ignore non-Echoes kind-30078 events or undecryptable entries
       }
     }
 
     // 2. Incoming shared notes & recipient edit proposals/leave controls (`#p: [pubkey]`)
-    const shareRaw = ownRaw.filter((e) => e.pubkey !== pubkey && e.tags.some((t) => t[0] === 'p' && t[1] === pubkey));
-    const shareCoords = selectNewestPerCoordinate(shareRaw, { maxCoordinates: 500 });
+    const shareCoords = selectNewestPerCoordinate(shareRes.events, { maxCoordinates: MAX_INBOUND_SHARES });
 
     for (const ev of shareCoords.values()) {
+      const shareKey = `share:${ev.pubkey}:${getDTag(ev)}`;
+      if (await pullIndex.findUnchanged(shareKey, ev.id)) continue;
       if (
         !(await isAuthenticNostrEvent(ev, {
           expectedKind: NOTE_EVENT_KIND,
@@ -306,6 +344,7 @@ export class NotesSyncService {
               synced: false,
             });
             mergedCount++;
+            onProgress?.({ mergedCount });
           }
           continue;
         }
@@ -326,11 +365,13 @@ export class NotesSyncService {
             const stored = { ...incoming, ownerPubkey: ev.pubkey, synced: true, nostrEventId: ev.id };
             if (existing && this.isNoteBeingEdited(incoming.id)) {
               this.onConflict?.(existing, stored);
-            } else {
-              await this.storage.putRecord(stored.id, stored);
-              mergedCount++;
+              continue;
             }
+            await this.storage.putRecord(stored.id, stored);
+            mergedCount++;
+            onProgress?.({ mergedCount });
           }
+          await pullIndex.remember(shareKey, ev.id, incoming);
         } else if (d === expectedEditD) {
           // Recipient -> Me (edit proposal on a note I own)
           const owned = await this.storage.getRecord(incoming.id);
@@ -349,17 +390,20 @@ export class NotesSyncService {
             };
             if (this.isNoteBeingEdited(owned.id)) {
               this.onConflict?.(owned, merged);
-            } else {
-              await this.storage.putRecord(merged.id, merged);
-              mergedCount++;
+              continue;
             }
+            await this.storage.putRecord(merged.id, merged);
+            mergedCount++;
+            onProgress?.({ mergedCount });
           }
+          await pullIndex.remember(shareKey, ev.id, incoming);
         }
       } catch {
         // Skip undecryptable or foreign #p events
       }
     }
+    await pullIndex.save();
 
-    return { mergedCount };
+    return { mergedCount, truncated, incompleteRelays };
   }
 }

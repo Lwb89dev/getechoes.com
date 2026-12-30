@@ -11,6 +11,28 @@
  */
 
 import { el, sanitizeHref } from '../../packages/echoes_core/sanitize.js';
+import { buildRoadstrIntentUrl, isAndroidBrowser } from '../../packages/echoes_core/places.js';
+
+function tryRewriteOsmToRoadstr(url, label) {
+  if (!isAndroidBrowser()) return url;
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)openstreetmap\.org$/i.test(u.hostname)) return url;
+    let lat = Number(u.searchParams.get('mlat'));
+    let lon = Number(u.searchParams.get('mlon'));
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      const m = u.hash.match(/map=\d+\/(-?\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)/);
+      if (m) {
+        lat = Number(m[1]);
+        lon = Number(m[2]);
+      }
+    }
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      return buildRoadstrIntentUrl(lat, lon, label) || url;
+    }
+  } catch { /* ignore */ }
+  return url;
+}
 
 const INLINE_TOKEN_RE =
   /(!\[[^\]]*\]\(attachment:\/\/[^)]+\)|\[\[[^\]]+\]\]|\[[^\]]+\]\((?:[^()\s]+|\([^()]*\))+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\+\+[^+]+\+\+|\*[^*]+\*)/g;
@@ -75,8 +97,18 @@ function renderInlineNodes(text, { onWikilinkClick, onRenderAttachment }) {
             )
           );
         } else if (safe) {
+          const finalHref = tryRewriteOsmToRoadstr(safe, label);
+          const isIntent = finalHref.startsWith('intent:');
           nodes.push(
-            el('a', { href: safe, target: '_blank', rel: 'noopener noreferrer', onClick: (e) => e.stopPropagation() }, label)
+            el(
+              'a',
+              {
+                href: finalHref,
+                ...(isIntent ? {} : { target: '_blank', rel: 'noopener noreferrer' }),
+                onClick: (e) => e.stopPropagation(),
+              },
+              label
+            )
           );
         } else {
           nodes.push(document.createTextNode(label));

@@ -14,6 +14,7 @@ import {
   isAuthenticNostrEvent,
   selectNewestPerCoordinate,
 } from '../../packages/echoes_nostr/event.js';
+import { PullIndex } from '../../packages/echoes_storage/pull_index.js';
 import {
   TASK_EVENT_KIND,
   TASK_DELETION_KIND,
@@ -26,6 +27,9 @@ import {
   shouldMirrorToCalendar,
   buildAstraeaMirrorEventJson,
 } from './model.js';
+
+const PULL_INDEX_KEY = 'tasks_pull_index';
+const MAX_TASKS = 5000;
 
 export class TasksSyncService {
   constructor({ storage, relayPool, signerManager, logger }) {
@@ -180,23 +184,34 @@ export class TasksSyncService {
     }
   }
 
-  async pullRemote(relays) {
+  /** `onProgress()` is called after every merged task. */
+  async pullRemote(relays, { onProgress = null } = {}) {
     const pubkey = this.signerManager.getState().pubkeyHex;
     if (!pubkey) return { mergedCount: 0 };
 
-    const { events } = await this.relayPool.fetchEvents(
+    const { events, truncated, incompleteRelays } = await this.relayPool.fetchAllEvents(
       relays,
-      [{ kinds: [TASK_EVENT_KIND], authors: [pubkey] }],
-      { timeoutMs: 10_000, maxEvents: 2000 }
+      { kinds: [TASK_EVENT_KIND], authors: [pubkey] },
+      {
+        timeoutMs: 10_000,
+        // Several relays may each hold a different version of the same task
+        maxEvents: MAX_TASKS * 2,
+        keep: (ev) => Boolean(getDTag(ev)?.startsWith(TASK_DTAG_PREFIX)),
+      }
     );
+    if (truncated || incompleteRelays.length > 0) {
+      this.logger?.warn('tasks-sync', 'Partial remote history', { truncated, incompleteRelays: incompleteRelays.length });
+    }
 
     const newest = selectNewestPerCoordinate(events, {
       dPrefix: TASK_DTAG_PREFIX,
-      maxCoordinates: 512,
+      maxCoordinates: MAX_TASKS,
     });
 
+    const pullIndex = await PullIndex.load(this.storage, PULL_INDEX_KEY);
     let mergedCount = 0;
     for (const ev of newest.values()) {
+      if (await pullIndex.findUnchanged(getDTag(ev), ev.id)) continue;
       if (!(await isAuthenticNostrEvent(ev, { expectedPubkey: pubkey, expectedKind: TASK_EVENT_KIND, maxContentChars: 90_000 }))) {
         continue;
       }
@@ -223,12 +238,15 @@ export class TasksSyncService {
           };
           await this.storage.putRecord(merged.id, merged);
           mergedCount++;
+          onProgress?.({ mergedCount });
         }
+        await pullIndex.remember(rawDTag, ev.id, incoming);
       } catch {
         // Skip undecryptable or malformed remote event safely
       }
     }
+    await pullIndex.save();
 
-    return { mergedCount };
+    return { mergedCount, truncated, incompleteRelays };
   }
 }

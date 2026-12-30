@@ -6,10 +6,12 @@
 import { bytesToHex, hexToBytes, isHex64, isHex128 } from '../echoes_core/ids.js';
 import { schnorrVerify, sha256 } from '../echoes_crypto/secp256k1.js';
 
-export const MAX_EVENT_TAGS = 64;
+// Batched NIP-09 deletions and NIP-52 events with many participants exceed 64 tags; dropping
+// them would resurrect deleted items. MAX_TOTAL_TAG_CHARS still bounds the hashing cost.
+export const MAX_EVENT_TAGS = 256;
 export const MAX_TAG_ITEMS = 16;
 export const MAX_TAG_VALUE_CHARS = 1024;
-export const MAX_TOTAL_TAG_CHARS = 16384;
+export const MAX_TOTAL_TAG_CHARS = 65536;
 export const DEFAULT_MAX_CONTENT_CHARS = 200_000;
 export const DEFAULT_MAX_FUTURE_SKEW_SEC = 10 * 60; // 10 minutes (Echoes Notes spec)
 
@@ -95,6 +97,14 @@ export async function isAuthenticNostrEvent(
   const computedId = await computeEventId(event);
   if (computedId !== event.id) return false;
   return schnorrVerify(event.sig, hexToBytes(event.id), event.pubkey);
+}
+
+/**
+ * Cheap format check for a NIP-44 v2 payload (base64 whose first byte is 0x02), used to
+ * avoid asking the signer to decrypt plaintext or NIP-04 records written by other apps.
+ */
+export function looksLikeNip44Payload(content) {
+  return typeof content === 'string' && content.length >= 132 && /^A[g-v]/.test(content);
 }
 
 /**

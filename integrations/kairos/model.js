@@ -18,6 +18,8 @@ export const ASTRAEA_MIRROR_DTAG_PREFIX = 'epochs:';
 export const DEFAULT_TASKS_RELAYS = Object.freeze([
   'wss://nos.lol',
   'wss://relay.damus.io',
+  'wss://relay.primal.net',
+  'wss://nostr.mom',
 ]);
 
 export const SUGGESTED_TASKS_RELAYS = Object.freeze([

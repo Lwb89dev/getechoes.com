@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'echoes-tasks-v1';
+const CACHE_VERSION = 'echoes-tasks-v3';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -48,14 +48,11 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const network = fetch(req)
-        .then((res) => {
-          if (res.ok && res.type === 'basic') caches.open(CACHE_VERSION).then((c) => c.put(req, res.clone()));
-          return res;
-        })
-        .catch(() => cached);
-      return cached || network;
-    })
+    fetch(req)
+      .then((res) => {
+        if (res.ok && res.type === 'basic') caches.open(CACHE_VERSION).then((c) => c.put(req, res.clone()));
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });

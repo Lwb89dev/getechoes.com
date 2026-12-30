@@ -4,7 +4,7 @@
  * configuration or the active window.location origin.
  */
 
-const SUBDOMAIN_APPS = Object.freeze(['calendar', 'tasks', 'notes']);
+const SUBDOMAIN_APPS = Object.freeze(['calendar', 'tasks', 'notes', 'mail']);
 
 export function isValidOrigin(raw) {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 2048) return false;
@@ -30,6 +30,7 @@ export function deriveOriginsFromRootDomain(rootDomain, protocol = 'https:') {
     calendar: `${proto}//calendar.${clean}`,
     tasks: `${proto}//tasks.${clean}`,
     notes: `${proto}//notes.${clean}`,
+    mail: `${proto}//mail.${clean}`,
   };
 }
 
@@ -52,6 +53,7 @@ export function resolveEcosystemConfig(explicitConfig = null, locationLike = nul
             calendar: o.calendar.replace(/\/+$/, ''),
             tasks: o.tasks.replace(/\/+$/, ''),
             notes: o.notes.replace(/\/+$/, ''),
+            ...(isValidOrigin(o.mail) ? { mail: o.mail.replace(/\/+$/, '') } : {}),
           },
           version: explicitConfig.version || '0.1.0',
           environment: explicitConfig.environment || 'production',
@@ -69,6 +71,7 @@ export function resolveEcosystemConfig(explicitConfig = null, locationLike = nul
           calendar: derived.calendar,
           tasks: derived.tasks,
           notes: derived.notes,
+          mail: derived.mail,
         },
         version: explicitConfig.version || '0.1.0',
         environment: explicitConfig.environment || 'production',

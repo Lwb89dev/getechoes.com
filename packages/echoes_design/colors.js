@@ -183,17 +183,27 @@ export function mutedTextColorOn(bgHex) {
   return rgbToHex(blendRgb(fg, bg, hi));
 }
 
-export function computeCardSurfaceStyle(rawHex, isDark) {
+/**
+ * Computes luminous, stained-glass card styling matching upstream Kairos & Echoes.
+ * Keeps bright user-chosen swatches vivid and saturated in BOTH light and dark mode
+ * (never muddying them into dull dark brown/grey), while guaranteeing WCAG AA contrast
+ * (`>= 4.5:1`) via dynamic ink selection (`#1C1233` on bright tints, `#F8F2FF` on dark tints).
+ */
+export function computeCardSurfaceStyle(rawHex, isDark, { preserveVivid = true } = {}) {
   if (!rawHex) return null;
-  const baseHex = isDark ? deepenForDarkDesk(rawHex) : rawHex;
+  const baseHex = !preserveVivid && isDark ? deepenForDarkDesk(rawHex) : rawHex;
   const fg = readableTextColorOn(baseHex);
   const muted = mutedTextColorOn(baseHex);
-  const topAlpha = fg === '#F8F2FF' ? 0.10 : 0.34;
+  const topAlpha = fg === '#F8F2FF' ? 0.16 : 0.30;
+  const bottomAlpha = fg === '#F8F2FF' ? 0.14 : 0.08;
   const topHex = rgbToHex(blendRgb([255, 255, 255], hexToRgb(baseHex), topAlpha));
+  const bottomHex = rgbToHex(blendRgb([0, 0, 0], hexToRgb(baseHex), bottomAlpha));
+  const borderColor = fg === '#F8F2FF' ? 'rgba(255, 255, 255, 0.28)' : 'rgba(28, 18, 51, 0.16)';
   return {
-    background: `linear-gradient(180deg, ${topHex} 0%, ${baseHex} 100%)`,
+    background: `linear-gradient(155deg, ${topHex} 0%, ${baseHex} 58%, ${bottomHex} 100%)`,
     color: fg,
     mutedColor: muted,
+    borderColor,
     baseHex,
   };
 }

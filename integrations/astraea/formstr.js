@@ -14,6 +14,7 @@ import {
   nip44Decrypt,
 } from '../../packages/echoes_crypto/index.js';
 import { eventFromJson, VALID_RECURRENCES } from './model.js';
+import { cssHexToArgb } from '../../packages/echoes_design/colors.js';
 
 export const FORMSTR_CALENDAR_LIST_KIND = 32123;
 export const FORMSTR_PRIVATE_EVENT_KIND = 32678;
@@ -139,8 +140,25 @@ export async function encryptFormstrPrivateEvent(ev, authorPubkeyHex) {
   return { viewKey, ciphertext };
 }
 
-export async function decryptFormstrPrivateEvent(nostrEvent, viewKeyBech32, fallbackTz = 'UTC') {
-  const viewPrivHex = formstrViewKeyDecode(viewKeyBech32);
+function decodeViewKeyHexFlexible(viewKey) {
+  const trimmed = String(viewKey || '').trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return trimmed.toLowerCase();
+  return formstrViewKeyDecode(trimmed);
+}
+
+function parseUnixSecOrMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return NaN;
+  return Math.abs(n) > 1e12 ? Math.round(n) : Math.round(n * 1000);
+}
+
+export async function decryptFormstrPrivateEvent(
+  nostrEvent,
+  viewKeyBech32,
+  fallbackTz = 'UTC',
+  calendarColorHex = null
+) {
+  const viewPrivHex = decodeViewKeyHexFlexible(viewKeyBech32);
   const viewPubHex = getPublicKeyHex(viewPrivHex);
   const innerJson = await nip44Decrypt(nostrEvent.content, viewPrivHex, viewPubHex);
   const tags = JSON.parse(innerJson);
@@ -149,13 +167,14 @@ export async function decryptFormstrPrivateEvent(nostrEvent, viewKeyBech32, fall
   const find = (k) => tags.find((t) => Array.isArray(t) && t[0] === k)?.[1];
   const id = String(find('d') || getDTag(nostrEvent) || '');
   if (!id) return null;
-  const startSec = Number(find('start'));
-  const endSec = Number(find('end'));
-  if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) return null;
+  const startMs = parseUnixSecOrMs(find('start'));
+  if (!Number.isFinite(startMs)) return null;
+  const rawEndMs = parseUnixSecOrMs(find('end'));
+  const endMsRaw = Number.isFinite(rawEndMs) ? rawEndMs : startMs + 3_600_000;
 
   const isAllDay =
-    startSec % 86400 === 0 && endSec % 86400 === 0 && endSec > startSec;
-  const endMs = isAllDay ? (endSec - 1) * 1000 : endSec * 1000;
+    startMs % 86_400_000 === 0 && endMsRaw % 86_400_000 === 0 && endMsRaw > startMs;
+  const endMs = isAllDay ? endMsRaw - 1000 : endMsRaw;
 
   let recurrence = null;
   const rrule = tags.find((t) => t[0] === 'l' && typeof t[1] === 'string' && t[1].includes('FREQ='))?.[1];
@@ -166,13 +185,14 @@ export async function decryptFormstrPrivateEvent(nostrEvent, viewKeyBech32, fall
 
   return eventFromJson({
     id,
-    title: String(find('title') || ''),
+    title: String(find('title') || find('name') || ''),
     description: String(find('description') || ''),
-    startTimeUtc: new Date(startSec * 1000).toISOString(),
-    endTimeUtc: new Date(Math.max(startSec * 1000, endMs)).toISOString(),
-    timezone: fallbackTz,
+    startTimeUtc: new Date(startMs).toISOString(),
+    endTimeUtc: new Date(Math.max(startMs, endMs)).toISOString(),
+    timezone: String(find('start_tzid') || fallbackTz),
     isAllDay,
     recurrence,
+    color: calendarColorHex ? cssHexToArgb(calendarColorHex, '0xFF2196F3') : '0xFF2196F3',
     location: find('location') ? String(find('location')) : null,
     formstrViewKey: viewKeyBech32,
     formstrEventId: nostrEvent.id,

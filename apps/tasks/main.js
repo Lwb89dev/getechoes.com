@@ -5,12 +5,13 @@ import {
   DiagnosticsLogger,
   I18n,
   SUPPORTED_LOCALES,
+  DEFAULT_PROFILE_CLIENT_ID,
   normalizeSecureRelayUrl,
   sanitizeRelayList,
   nextMonotonicTimestampMs,
 } from './packages/echoes_core/index.js';
-import { RelayPool, fetchProfile } from './packages/echoes_nostr/index.js';
-import { SignerManager, Nip07Signer, Nip46Signer, APP_MINIMAL_PERMS } from './packages/echoes_signer/index.js';
+import { RelayPool, fetchProfile, fetchNip65Relays } from './packages/echoes_nostr/index.js';
+import { SignerManager } from './packages/echoes_signer/index.js';
 import {
   AccountStorage,
   OriginSessionStore,
@@ -27,6 +28,7 @@ import {
   openCommandPalette,
   showModal,
   ToastHost,
+  createSessionRestorer,
 } from './packages/echoes_design/index.js';
 import { PwaManager, ReminderScheduler, ShortcutRegistry } from './packages/echoes_platform/index.js';
 import {
@@ -71,6 +73,7 @@ class TasksApp {
     this.storage = null;
     this.syncService = null;
     this.syncEngine = null;
+    this.sessionRestorer = null;
     this.shell = null;
     this.pwa = null;
 
@@ -91,6 +94,8 @@ class TasksApp {
         relays: [...DEFAULT_TASKS_RELAYS],
         homeRelayUrl: null,
         notificationsEnabled: true,
+        profileClientId: DEFAULT_PROFILE_CLIENT_ID,
+        customProfileTemplate: '',
       },
     };
   }
@@ -100,6 +105,8 @@ class TasksApp {
     this.sessionStore = await new OriginSessionStore(APP_ID).open();
     this.state.settings.theme = (await this.sessionStore.getPreference('theme', 'dark')) || 'dark';
     this.state.settings.locale = (await this.sessionStore.getPreference('locale', 'system')) || 'system';
+    this.state.settings.profileClientId = (await this.sessionStore.getPreference('profileClientId', DEFAULT_PROFILE_CLIENT_ID)) || DEFAULT_PROFILE_CLIENT_ID;
+    this.state.settings.customProfileTemplate = (await this.sessionStore.getPreference('customProfileTemplate', '')) || '';
     this.applyTheme();
     await this.i18n.init(this.state.settings.locale);
 
@@ -125,13 +132,25 @@ class TasksApp {
     const savedSession = await this.sessionStore.getSession();
     await this.openAccountWorkspace(savedSession?.pubkeyHex || null);
 
-    if (savedSession?.signerType === 'nip46' && savedSession.nip46Session) {
-      this.reconnectSavedNip46(savedSession.nip46Session).catch(() => {});
-    } else if (savedSession?.signerType === 'nip07') {
-      this.reconnectSavedNip07(savedSession.pubkeyHex).catch(() => {});
-    }
+    this.sessionRestorer = createSessionRestorer({
+      sessionStore: this.sessionStore,
+      signerManager: this.signerManager,
+      appId: APP_ID,
+      toast: this.toast,
+      logger: this.logger,
+      onSignIn: () => this.openSignIn(),
+      onRestored: async ({ pubkeyHex, accountChanged }) => {
+        if (accountChanged) await this.openAccountWorkspace(pubkeyHex);
+        this.refreshProfile(pubkeyHex);
+        this.discoverUserRelaysAndSync(pubkeyHex, false).catch(() => {});
+      },
+    });
+    this.sessionRestorer.restore();
 
-    window.addEventListener('online', () => this.syncNow(false).catch(() => {}));
+    window.addEventListener('online', () => {
+      if (this.signerManager.getState().isConnected) this.syncNow(false).catch(() => {});
+      else this.sessionRestorer.restore();
+    });
   }
 
   applyTheme() {
@@ -206,8 +225,9 @@ class TasksApp {
       signerManager: this.signerManager,
       logger: this.logger,
       onStatusChange: () => this.updateChromeState(),
-      pullRemote: async (relays) => {
-        const res = await this.syncService.pullRemote(relays);
+      onPullProgress: () => this.showPulledTasks(),
+      pullRemote: async (relays, opts) => {
+        const res = await this.syncService.pullRemote(relays, opts);
         if (res.mergedCount > 0) await this.reloadTasks();
         return res;
       },
@@ -226,27 +246,16 @@ class TasksApp {
     this.updateChromeState();
   }
 
-  async reconnectSavedNip07(expectedPubkey) {
-    const pub = await this.signerManager.connect(new Nip07Signer());
-    if (pub !== expectedPubkey) {
-      await this.sessionStore.setSession({ signerType: 'nip07', pubkeyHex: pub });
-      await this.openAccountWorkspace(pub);
-    }
-    this.refreshProfile(pub);
-    this.syncNow(false).catch(() => {});
-  }
-
-  async reconnectSavedNip46(nip46Session) {
-    const signer = new Nip46Signer({
-      session: nip46Session,
-      perms: APP_MINIMAL_PERMS.tasks,
-      onSessionUpdate: (s) => {
-        this.sessionStore.setSession({ signerType: 'nip46', pubkeyHex: s.userPubHex, nip46Session: s });
-      },
-    });
-    const pub = await this.signerManager.connect(signer);
-    this.refreshProfile(pub);
-    this.syncNow(false).catch(() => {});
+  async discoverUserRelaysAndSync(pubkeyHex, userInitiated = false) {
+    try {
+      const nip65 = await fetchNip65Relays(this.relayPool, pubkeyHex, this.getAllRelays());
+      if (nip65.length > 0) {
+        this.state.settings.relays = sanitizeRelayList([...this.state.settings.relays, ...nip65], 12);
+        await this.storage.setKv('settings', this.state.settings);
+        this.updateChromeState();
+      }
+    } catch { /* non-fatal */ }
+    await this.syncNow(userInitiated);
   }
 
   async refreshProfile(pubkeyHex) {
@@ -266,10 +275,23 @@ class TasksApp {
       this.render();
       return;
     }
-    const all = await this.storage.getAllRecords();
-    this.state.tasks = sortTasksUpstreamOrder(all.filter((t) => !t.deleted));
+    await this.loadTasksFromStorage();
     this.rescheduleReminders();
     this.render();
+  }
+
+  async loadTasksFromStorage() {
+    const all = await this.storage.getAllRecords();
+    this.state.tasks = sortTasksUpstreamOrder(all.filter((t) => !t.deleted));
+  }
+
+  /** Shows tasks merged so far, unless that would interrupt typing or a selection. */
+  async showPulledTasks() {
+    if (this.storage.isLocked()) return;
+    await this.loadTasksFromStorage();
+    const isTyping = this.shell.main.contains(document.activeElement) &&
+      document.activeElement.matches('input, textarea, select');
+    if (!isTyping && this.state.multiSelected.size === 0) this.renderWorkspace();
   }
 
   rescheduleReminders() {
@@ -719,7 +741,7 @@ class TasksApp {
       'article',
       {
         class: `task-row surface-card ${isSelected ? 'selected' : ''}`,
-        style: style ? { background: style.background, color: style.color } : null,
+        style: style ? { background: style.background, color: style.color, borderColor: style.borderColor } : null,
         onClick: (e) => {
           if (e.ctrlKey || e.metaKey || e.shiftKey) {
             if (this.state.multiSelected.has(task.id)) this.state.multiSelected.delete(task.id);
@@ -958,18 +980,29 @@ class TasksApp {
     });
   }
 
+  async saveProfileClientPref({ profileClientId, customProfileTemplate }) {
+    this.state.settings.profileClientId = profileClientId;
+    this.state.settings.customProfileTemplate = customProfileTemplate;
+    await this.sessionStore.setPreference('profileClientId', profileClientId);
+    await this.sessionStore.setPreference('customProfileTemplate', customProfileTemplate);
+    if (this.storage) await this.storage.setKv('settings', this.state.settings);
+  }
+
   openSignIn() {
     openSignerModal({
       appId: APP_ID,
       appName: APP_NAME,
       signerManager: this.signerManager,
+      profileClientId: this.state.settings.profileClientId,
+      customProfileTemplate: this.state.settings.customProfileTemplate,
+      onProfileClientChange: (pref) => this.saveProfileClientPref(pref),
       onToast: (m, o) => this.toast.show(m, o),
-      onConnected: async ({ signerType, pubkeyHex, nip46Session }) => {
+      onConnected: async ({ signerType, pubkeyHex, nip46Session, profileClientId, customProfileTemplate }) => {
+        if (profileClientId) await this.saveProfileClientPref({ profileClientId, customProfileTemplate });
         await this.sessionStore.setSession({ signerType, pubkeyHex, nip46Session });
         await this.openAccountWorkspace(pubkeyHex);
         this.refreshProfile(pubkeyHex);
-        this.syncNow(false).catch(() => {});
-        this.toast.show('Signed in via Nostr signer.', { tone: 'success' });
+        await this.discoverUserRelaysAndSync(pubkeyHex, true);
       },
     });
   }
@@ -982,6 +1015,9 @@ class TasksApp {
       profile: this.state.profile,
       storageLocked: this.storage.isLocked(),
       encryptionEnabled: this.storage.encryptionEnabled,
+      profileClientId: this.state.settings.profileClientId,
+      customProfileTemplate: this.state.settings.customProfileTemplate,
+      onProfileClientChange: (pref) => this.saveProfileClientPref(pref),
       onSignIn: () => this.openSignIn(),
       onSwitchAccount: () => this.openSignIn(),
       onLockWorkspace: () => { this.storage.lock(); this.render(); },

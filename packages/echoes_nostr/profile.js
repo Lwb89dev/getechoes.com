@@ -12,7 +12,39 @@ export const PROFILE_FALLBACK_RELAYS = Object.freeze([
   'wss://purplepag.es',
   'wss://relay.damus.io',
   'wss://nos.lol',
+  'wss://relay.primal.net',
 ]);
+
+export const NIP65_RELAY_LIST_KIND = 10002;
+
+/**
+ * Fetches the user's NIP-65 (kind: 10002) relay list so newly authenticated
+ * web apps can discover where the user's Android events/tasks/notes live.
+ */
+export async function fetchNip65Relays(pool, pubkeyHex, userRelays = []) {
+  if (!isHex64(pubkeyHex)) return [];
+  const { normalizeSecureRelayUrl } = await import('../echoes_core/relay_url.js');
+  const seedRelays = [...new Set([...userRelays, ...PROFILE_FALLBACK_RELAYS])];
+  const { events } = await pool.fetchEvents(
+    seedRelays,
+    [{ kinds: [NIP65_RELAY_LIST_KIND], authors: [pubkeyHex.toLowerCase()], limit: 4 }],
+    { timeoutMs: 7000, maxEvents: 16 }
+  );
+  events.sort((a, b) => b.created_at - a.created_at);
+  for (const ev of events) {
+    if (await isAuthenticNostrEvent(ev, { expectedPubkey: pubkeyHex, expectedKind: NIP65_RELAY_LIST_KIND })) {
+      const urls = [];
+      for (const tag of ev.tags || []) {
+        if (Array.isArray(tag) && tag[0] === 'r' && typeof tag[1] === 'string') {
+          const norm = normalizeSecureRelayUrl(tag[1]);
+          if (norm) urls.push(norm);
+        }
+      }
+      if (urls.length > 0) return [...new Set(urls)].slice(0, 12);
+    }
+  }
+  return [];
+}
 
 export const NIP50_SEARCH_RELAYS = Object.freeze([
   'wss://relay.nostr.band',

@@ -25,6 +25,7 @@ export const SYNC_STATES = Object.freeze({
 
 export const MAX_QUEUE_ITEMS = 500;
 export const MAX_RETRY_ATTEMPTS = 8;
+export const PULL_PROGRESS_INTERVAL_MS = 750;
 
 export function computeBackoffMs(attempts) {
   const capped = Math.min(Math.max(1, attempts), 8);
@@ -43,22 +44,31 @@ export function resolveLww(localUpdatedAtMs, remoteUpdatedAtMs) {
 }
 
 export class SyncEngine {
-  constructor({ storage, signerManager, logger, onStatusChange = null, processQueueItem, pullRemote }) {
+  /**
+   * `pullRemote(relays, { onProgress })` may report merged records while it runs.
+   * `onPullProgress()` is then called at most every `PULL_PROGRESS_INTERVAL_MS`, so apps
+   * can show data early when a slow signer decrypts a long history.
+   */
+  constructor({ storage, signerManager, logger, onStatusChange = null, onPullProgress = null, processQueueItem, pullRemote }) {
     this.storage = storage;
     this.signerManager = signerManager;
     this.logger = logger;
     this.onStatusChange = onStatusChange;
+    this.onPullProgress = onPullProgress;
     this.processQueueItem = processQueueItem;
     this.pullRemote = pullRemote;
 
     this.inFlight = null;
     this.retryTimer = null;
+    this.progressTimer = null;
+    this.disposed = false;
     this.state = {
       running: false,
       phase: 'idle', // idle | pulling | pushing | error
       pendingCount: 0,
       lastSyncedAt: null,
       lastError: null,
+      lastPullSummary: null,
       progress: null,
     };
   }
@@ -126,6 +136,7 @@ export class SyncEngine {
     this._emit();
 
     let pulled = 0;
+    let pullDetails = null;
     let pushed = 0;
     let failed = 0;
     let earliestRetryMs = null;
@@ -133,8 +144,9 @@ export class SyncEngine {
     try {
       // 1. Pull remote state first so we merge newer remote edits before pushing
       if (this.pullRemote) {
-        const pullRes = await this.pullRemote(relays);
-        pulled = pullRes?.mergedCount || 0;
+        pullDetails = await this._pullWithProgress(relays);
+        pulled = pullDetails?.mergedCount || 0;
+        this.state.lastPullSummary = pullDetails || null;
       }
 
       // 2. Drain persistent outgoing queue sequentially per record
@@ -194,7 +206,7 @@ export class SyncEngine {
         this._scheduleRetry(earliestRetryMs, relays);
       }
 
-      return { ok: failed === 0, pulled, pushed, failed };
+      return { ok: failed === 0, pulled, pullDetails, pushed, failed };
     } catch (err) {
       this.state.running = false;
       this.state.phase = 'error';
@@ -202,6 +214,30 @@ export class SyncEngine {
       this._emit();
       this.logger?.error('sync', 'Sync cycle error', { error: err?.message });
       return { ok: false, pulled, pushed, failed: failed + 1, error: err?.message };
+    }
+  }
+
+  async _pullWithProgress(relays) {
+    const notify = () => {
+      this.progressTimer = null;
+      if (this.disposed) return;
+      Promise.resolve(this.onPullProgress?.()).catch(() => {});
+    };
+    let completed = false;
+    try {
+      const details = await this.pullRemote(relays, {
+        onProgress: () => {
+          if (this.disposed) return;
+          this.progressTimer ??= setTimeout(notify, PULL_PROGRESS_INTERVAL_MS);
+        },
+      });
+      completed = true;
+      return details;
+    } finally {
+      const pending = this.progressTimer !== null;
+      clearTimeout(this.progressTimer);
+      this.progressTimer = null;
+      if (pending && !completed) notify(); // Interrupted pull: still show what was merged
     }
   }
 
@@ -216,6 +252,9 @@ export class SyncEngine {
   }
 
   dispose() {
+    this.disposed = true;
+    clearTimeout(this.progressTimer);
+    this.progressTimer = null;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;

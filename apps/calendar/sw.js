@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'echoes-calendar-v1';
+const CACHE_VERSION = 'echoes-calendar-v3';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -54,18 +54,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-first for same-origin app assets so updates load immediately online while remaining offline-capable
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const network = fetch(req)
-        .then((res) => {
-          if (res.ok && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE_VERSION).then((c) => c.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || network;
-    })
+    fetch(req)
+      .then((res) => {
+        if (res.ok && res.type === 'basic') {
+          const copy = res.clone();
+          caches.open(CACHE_VERSION).then((c) => c.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });

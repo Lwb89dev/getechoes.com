@@ -5,16 +5,17 @@ import {
   DiagnosticsLogger,
   I18n,
   SUPPORTED_LOCALES,
+  DEFAULT_PROFILE_CLIENT_ID,
   normalizeSecureRelayUrl,
   sanitizeRelayList,
-  sanitizeHref,
+  resolvePlaceAction,
   nextMonotonicTimestampMs,
   isHex64,
   truncatePubkey,
 } from './packages/echoes_core/index.js';
 import { npubEncode, npubDecode } from './packages/echoes_crypto/index.js';
-import { RelayPool, fetchProfile, fetchContacts, resolveNip05 } from './packages/echoes_nostr/index.js';
-import { SignerManager, Nip07Signer, Nip46Signer, APP_MINIMAL_PERMS } from './packages/echoes_signer/index.js';
+import { RelayPool, fetchProfile, fetchNip65Relays, resolveNip05 } from './packages/echoes_nostr/index.js';
+import { SignerManager } from './packages/echoes_signer/index.js';
 import {
   AccountStorage,
   OriginSessionStore,
@@ -27,12 +28,14 @@ import {
   CALENDAR_EVENT_COLORS,
   argbToCssHex,
   computeCardSurfaceStyle,
+  attachSpringPillSlider,
   mountAppShell,
   openSignerModal,
   openAccountMenuModal,
   openCommandPalette,
   showModal,
   ToastHost,
+  createSessionRestorer,
 } from './packages/echoes_design/index.js';
 import { PwaManager, ReminderScheduler, ShortcutRegistry } from './packages/echoes_platform/index.js';
 import {
@@ -108,11 +111,13 @@ class CalendarApp {
     this.storage = null;
     this.syncService = null;
     this.syncEngine = null;
+    this.sessionRestorer = null;
     this.shell = null;
     this.pwa = null;
 
     this.state = {
       viewMode: 'month', // month | week | day | agenda
+      agendaScope: 'upcoming', // upcoming | all
       focusedDate: new Date(),
       selectedDate: new Date(),
       selectedEventId: null,
@@ -121,6 +126,7 @@ class CalendarApp {
       showMirroredTasks: true,
       events: [],
       profile: null,
+      lastSyncSummary: null,
       lastDeletedUndo: null,
       hasUnsavedEdit: false,
       settings: {
@@ -129,10 +135,18 @@ class CalendarApp {
         locale: 'system',
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
         relays: [...DEFAULT_CALENDAR_RELAYS],
+        relaysCustomized: false,
         homeRelayUrl: null,
         notificationsEnabled: true,
+        profileClientId: DEFAULT_PROFILE_CLIENT_ID,
+        customProfileTemplate: '',
       },
     };
+    this.viewTabsEl = null;
+    this.viewTabsSlider = null;
+    this.viewTabButtons = new Map();
+    this.workspaceContentEl = null;
+    this.periodTitleEl = null;
   }
 
   async init() {
@@ -141,9 +155,13 @@ class CalendarApp {
     const savedTheme = (await this.sessionStore.getPreference('theme', 'dark')) || 'dark';
     const savedAccent = (await this.sessionStore.getPreference('accent', 'bitcoin')) || 'bitcoin';
     const savedLocale = (await this.sessionStore.getPreference('locale', 'system')) || 'system';
+    const savedClient = (await this.sessionStore.getPreference('profileClientId', DEFAULT_PROFILE_CLIENT_ID)) || DEFAULT_PROFILE_CLIENT_ID;
+    const savedCustomTpl = (await this.sessionStore.getPreference('customProfileTemplate', '')) || '';
     this.state.settings.theme = savedTheme;
     this.state.settings.accent = savedAccent;
     this.state.settings.locale = savedLocale;
+    this.state.settings.profileClientId = savedClient;
+    this.state.settings.customProfileTemplate = savedCustomTpl;
     this.applyTheme();
     await this.i18n.init(savedLocale);
 
@@ -172,14 +190,24 @@ class CalendarApp {
     const savedSession = await this.sessionStore.getSession();
     await this.openAccountWorkspace(savedSession?.pubkeyHex || null);
 
-    if (savedSession?.signerType === 'nip46' && savedSession.nip46Session) {
-      this.reconnectSavedNip46(savedSession.nip46Session).catch(() => {});
-    } else if (savedSession?.signerType === 'nip07') {
-      this.reconnectSavedNip07(savedSession.pubkeyHex).catch(() => {});
-    }
+    this.sessionRestorer = createSessionRestorer({
+      sessionStore: this.sessionStore,
+      signerManager: this.signerManager,
+      appId: APP_ID,
+      toast: this.toast,
+      logger: this.logger,
+      onSignIn: () => this.openSignIn(),
+      onRestored: async ({ pubkeyHex, accountChanged }) => {
+        if (accountChanged) await this.openAccountWorkspace(pubkeyHex);
+        this.refreshProfile(pubkeyHex);
+        this.discoverUserRelaysAndSync(pubkeyHex, false).catch(() => {});
+      },
+    });
+    this.sessionRestorer.restore();
 
     window.addEventListener('online', () => {
-      this.syncNow().catch(() => {});
+      if (this.signerManager.getState().isConnected) this.syncNow(false).catch(() => {});
+      else this.sessionRestorer.restore();
     });
   }
 
@@ -272,6 +300,14 @@ class CalendarApp {
     const savedSettings = await this.storage.getKv('settings');
     if (savedSettings) {
       this.state.settings = { ...this.state.settings, ...savedSettings };
+      // Upgrade older 2-relay default profiles automatically unless user explicitly customized relays
+      if (!savedSettings.relaysCustomized) {
+        const merged = sanitizeRelayList([...(this.state.settings.relays || []), ...DEFAULT_CALENDAR_RELAYS], 16);
+        if (merged.length !== (this.state.settings.relays || []).length) {
+          this.state.settings.relays = merged;
+          await this.storage.setKv('settings', this.state.settings);
+        }
+      }
     }
     this.applyTheme();
     this.reminders.setEnabled(this.state.settings.notificationsEnabled !== false);
@@ -287,9 +323,12 @@ class CalendarApp {
       signerManager: this.signerManager,
       logger: this.logger,
       onStatusChange: () => this.updateChromeState(),
-      pullRemote: async (relays) => {
-        const res = await this.syncService.pullRemote(relays);
+      onPullProgress: () => this.showPulledEvents(),
+      pullRemote: async (relays, opts) => {
+        const res = await this.syncService.pullRemote(relays, opts);
+        this.state.lastSyncSummary = { ...res, syncedAt: Date.now() };
         if (res.mergedCount > 0) await this.reloadEvents();
+        else this.renderSidebar();
         return res;
       },
       processQueueItem: async (item, relays) => {
@@ -307,28 +346,19 @@ class CalendarApp {
     this.updateChromeState();
   }
 
-  async reconnectSavedNip07(expectedPubkey) {
-    const signer = new Nip07Signer();
-    const pub = await this.signerManager.connect(signer);
-    if (pub !== expectedPubkey) {
-      await this.sessionStore.setSession({ signerType: 'nip07', pubkeyHex: pub });
-      await this.openAccountWorkspace(pub);
-    }
-    this.refreshProfile(pub);
-    this.syncNow().catch(() => {});
-  }
-
-  async reconnectSavedNip46(nip46Session) {
-    const signer = new Nip46Signer({
-      session: nip46Session,
-      perms: APP_MINIMAL_PERMS.calendar,
-      onSessionUpdate: (s) => {
-        this.sessionStore.setSession({ signerType: 'nip46', pubkeyHex: s.userPubHex, nip46Session: s });
-      },
-    });
-    const pub = await this.signerManager.connect(signer);
-    this.refreshProfile(pub);
-    this.syncNow().catch(() => {});
+  async discoverUserRelaysAndSync(pubkeyHex, userInitiated = false) {
+    try {
+      const nip65 = await fetchNip65Relays(this.relayPool, pubkeyHex, this.getAllRelays());
+      if (nip65.length > 0) {
+        const merged = sanitizeRelayList([...this.state.settings.relays, ...nip65], 16);
+        if (merged.length !== this.state.settings.relays.length) {
+          this.state.settings.relays = merged;
+          await this.storage.setKv('settings', this.state.settings);
+          this.updateChromeState();
+        }
+      }
+    } catch { /* non-fatal */ }
+    await this.syncNow(userInitiated);
   }
 
   async refreshProfile(pubkeyHex) {
@@ -348,12 +378,23 @@ class CalendarApp {
       this.render();
       return;
     }
+    await this.loadEventsFromStorage();
+    this.rescheduleReminders();
+    this.render();
+  }
+
+  async loadEventsFromStorage() {
     const all = await this.storage.getAllRecords();
     this.state.events = all
       .filter((e) => !e.deleted)
       .sort((a, b) => Date.parse(a.startTimeUtc) - Date.parse(b.startTimeUtc));
-    this.rescheduleReminders();
-    this.render();
+  }
+
+  /** Shows events merged so far without rebuilding the sidebar (keeps search focus). */
+  async showPulledEvents() {
+    if (this.storage.isLocked()) return;
+    await this.loadEventsFromStorage();
+    this.renderMainWorkspace();
   }
 
   rescheduleReminders() {
@@ -407,9 +448,29 @@ class CalendarApp {
       return;
     }
     const res = await this.syncEngine.runSync({ force: userInitiated, relays });
+    const pd = res.pullDetails || this.state.lastSyncSummary;
     if (userInitiated) {
       if (res.ok) {
-        this.toast.show(`Synced (${res.pulled} updated, ${res.pushed} published).`, { tone: 'success' });
+        if (this.state.events.length === 0 && pd) {
+          const eoseN = pd.eoseRelays?.length ?? 0;
+          const totalR = pd.relaysQueried ?? relays.length;
+          if (pd.decryptErrors > 0) {
+            this.toast.show(
+              `Found ${pd.epochsCount} calendar event(s) on relays, but ${pd.decryptErrors} failed NIP-44 decryption (${pd.lastErrorCode || 'signer error'}).`,
+              { tone: 'warn', actionLabel: 'Diagnostics', onAction: () => this.openSyncDiagnosticsModal(), durationMs: 9000 }
+            );
+          } else {
+            this.toast.show(
+              `Synced ${eoseN}/${totalR} relays (${pd.raw30078Count ?? pd.rawCount} kind-30078, ${pd.epochsCount} Astraea, ${pd.formstrCount ?? 0} Formstr).`,
+              { tone: 'info', actionLabel: 'Diagnostics', onAction: () => this.openSyncDiagnosticsModal(), durationMs: 9000 }
+            );
+          }
+        } else {
+          this.toast.show(
+            `Synced (${res.pulled} updated, ${res.pushed} published · ${this.state.events.length} total).`,
+            { tone: 'success' }
+          );
+        }
       } else {
         this.toast.show(res.error || 'Some events could not be acknowledged yet.', { tone: 'warn' });
       }
@@ -525,9 +586,9 @@ class CalendarApp {
 
   render() {
     clearNode(this.shell.sidebar);
-    clearNode(this.shell.main);
-
     if (this.storage?.isLocked()) {
+      clearNode(this.shell.main);
+      this.viewTabsEl = null;
       this.renderLockedView();
       return;
     }
@@ -607,12 +668,65 @@ class CalendarApp {
       )
     );
 
+    const nextUpcoming = this.state.events.find((ev) => Date.parse(ev.endTimeUtc) >= Date.now()) || this.state.events[0] || null;
+    const summary = this.state.lastSyncSummary;
     const tzBadge = el(
-      'div',
-      { style: { fontSize: '0.78rem', color: 'var(--text-muted)' } },
-      `Display TZ: ${this.state.settings.timezone}`
+      'section',
+      { class: 'surface-card', style: { padding: '12px', fontSize: '0.8rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: '6px' } },
+      el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+        el('strong', { style: { color: 'var(--text-primary)', fontSize: '0.84rem' } }, `Events stored: ${this.state.events.length}`),
+        this.state.events.length > 0
+          ? el('button', {
+              type: 'button',
+              class: 'chip',
+              onClick: () => {
+                this.state.agendaScope = 'all';
+                this.setViewMode('agenda');
+                this.shell.closeSidebar();
+              },
+            }, 'View all')
+          : null
+      ),
+      nextUpcoming
+        ? el('button', {
+            type: 'button',
+            class: 'btn btn-ghost',
+            style: { minHeight: '30px', padding: '4px 8px', fontSize: '0.78rem', justifyContent: 'flex-start', textAlign: 'left' },
+            onClick: () => {
+              const target = new Date(nextUpcoming.startTimeUtc);
+              this.state.focusedDate = target;
+              this.state.selectedDate = target;
+              this.state.selectedEventId = nextUpcoming.id;
+              this.render();
+              this.shell.closeSidebar();
+            },
+          }, `Jump → ${nextUpcoming.title || '(Untitled)'} (${this.i18n.formatDate(nextUpcoming.startTimeUtc, { month: 'short', day: 'numeric' })})`)
+        : null,
+      summary
+        ? el('span', null, `Last sync: ${summary.eoseRelays?.length ?? 0}/${summary.relaysQueried ?? 0} relays · ${summary.epochsCount + summary.formstrCount + summary.nip52Count} found${summary.decryptErrors ? ` · ${summary.decryptErrors} decrypt err` : ''}`)
+        : null,
+      this.signerManager.getState().isConnected
+        ? el(
+            'div',
+            { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+            el('button', {
+              type: 'button',
+              class: 'chip',
+              onClick: () => this.openSyncDiagnosticsModal(),
+            }, 'Sync Diagnostics'),
+            this.state.events.length === 0
+              ? el('button', {
+                  type: 'button',
+                  class: 'chip',
+                  onClick: () => this.openSettingsModal(),
+                }, 'Relays ⚙')
+              : null
+          )
+        : null,
+      el('span', null, `Display TZ: ${this.state.settings.timezone}`)
     );
 
+    clearNode(this.shell.sidebar);
     this.shell.sidebar.append(newBtn, searchInput, miniCal, sources, tzBadge);
   }
 
@@ -672,15 +786,34 @@ class CalendarApp {
     );
   }
 
-  renderMainWorkspace() {
+  _ensureToolbarMounted() {
+    if (this.viewTabsEl && this.shell.main.contains(this.viewTabsEl)) return;
     clearNode(this.shell.main);
-    const f = this.state.focusedDate;
-    const periodTitle =
-      this.state.viewMode === 'month'
-        ? this.i18n.formatDate(f, { month: 'long', year: 'numeric' })
-        : this.state.viewMode === 'agenda'
-        ? 'Upcoming 60 Days'
-        : this.i18n.formatDate(f, { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' });
+    this.viewTabButtons.clear();
+
+    this.periodTitleEl = el('h1', { class: 'cal-period-title' }, '');
+    const tabBtns = ['month', 'week', 'day', 'agenda'].map((m) => {
+      const btn = el(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': this.state.viewMode === m ? 'true' : 'false',
+          class: this.state.viewMode === m ? 'active' : '',
+          onClick: () => this.setViewMode(m),
+        },
+        m[0].toUpperCase() + m.slice(1)
+      );
+      this.viewTabButtons.set(m, btn);
+      return btn;
+    });
+
+    this.viewTabsEl = el(
+      'div',
+      { class: 'view-tabs spring-pill-group', role: 'tablist', 'aria-label': 'Calendar view' },
+      ...tabBtns
+    );
+    this.viewTabsSlider = attachSpringPillSlider(this.viewTabsEl, 'button', 'active');
 
     const toolbar = el(
       'div',
@@ -691,26 +824,34 @@ class CalendarApp {
         el('button', { type: 'button', class: 'btn btn-ghost', onClick: () => this.goToday() }, 'Today'),
         el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Previous', onClick: () => this.stepPeriod(-1) }, '‹'),
         el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Next', onClick: () => this.stepPeriod(1) }, '›'),
-        el('h1', { class: 'cal-period-title' }, periodTitle)
+        this.periodTitleEl
       ),
-      el(
-        'div',
-        { class: 'view-tabs', role: 'tablist', 'aria-label': 'Calendar view' },
-        ...['month', 'week', 'day', 'agenda'].map((m) =>
-          el(
-            'button',
-            {
-              type: 'button',
-              role: 'tab',
-              'aria-selected': this.state.viewMode === m ? 'true' : 'false',
-              class: this.state.viewMode === m ? 'active' : '',
-              onClick: () => this.setViewMode(m),
-            },
-            m[0].toUpperCase() + m.slice(1)
-          )
-        )
-      )
+      this.viewTabsEl
     );
+
+    this.workspaceContentEl = el('div', { style: { display: 'contents' } });
+    const center = el('div', { class: 'cal-center' }, toolbar, this.workspaceContentEl);
+    this.inspectorHostEl = el('div', { style: { display: 'contents' } });
+    this.shell.main.appendChild(el('div', { class: 'cal-workspace' }, center, this.inspectorHostEl));
+  }
+
+  renderMainWorkspace() {
+    this._ensureToolbarMounted();
+    const f = this.state.focusedDate;
+    this.periodTitleEl.textContent =
+      this.state.viewMode === 'month'
+        ? this.i18n.formatDate(f, { month: 'long', year: 'numeric' })
+        : this.state.viewMode === 'agenda'
+        ? (this.state.agendaScope === 'all' ? `All Synced Events (${this.getFilteredEvents().length})` : 'Upcoming 60 Days')
+        : this.i18n.formatDate(f, { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' });
+
+    // Spring-slide active pill without recreating the tab bar DOM!
+    for (const [mode, btn] of this.viewTabButtons.entries()) {
+      const isAct = mode === this.state.viewMode;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    }
+    this.viewTabsSlider?.sync(false);
 
     let viewNode;
     if (this.state.viewMode === 'month') viewNode = this.buildMonthView();
@@ -718,16 +859,11 @@ class CalendarApp {
     else if (this.state.viewMode === 'day') viewNode = this.buildDayView();
     else viewNode = this.buildAgendaView();
 
-    const inspector = this.buildInspectorPanel();
+    clearNode(this.workspaceContentEl);
+    this.workspaceContentEl.appendChild(viewNode);
 
-    this.shell.main.appendChild(
-      el(
-        'div',
-        { class: 'cal-workspace' },
-        el('div', { class: 'cal-center' }, toolbar, viewNode),
-        inspector
-      )
-    );
+    clearNode(this.inspectorHostEl);
+    this.inspectorHostEl.appendChild(this.buildInspectorPanel());
   }
 
   buildEventPill(occ) {
@@ -770,9 +906,19 @@ class CalendarApp {
     const gridEnd = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + 42);
 
     const events = this.getFilteredEvents();
-    const occs = events.flatMap((ev) => expandOccurrences(ev, gridStart.getTime(), gridEnd.getTime()));
+    const occs = events.flatMap((ev) => expandOccurrences(ev, gridStart.getTime() - 86_400_000, gridEnd.getTime() + 86_400_000));
     const todayKey = localDateKey(new Date());
     const selKey = localDateKey(this.state.selectedDate);
+
+    const occMatchesDay = (o, day, dayStart, dayEnd) => {
+      if (o.event.isAllDay) {
+        const key = localDateKey(day);
+        const sKey = new Date(o.startMs).toISOString().slice(0, 10);
+        const eKey = new Date(o.endMs).toISOString().slice(0, 10);
+        return key >= sKey && key <= eKey;
+      }
+      return o.isPoint ? o.startMs >= dayStart && o.startMs < dayEnd : o.startMs < dayEnd && o.endMs > dayStart;
+    };
 
     const grid = el('div', { class: 'month-grid' });
     for (let i = 0; i < 42; i++) {
@@ -780,7 +926,7 @@ class CalendarApp {
       const dayStart = day.getTime();
       const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime();
       const key = localDateKey(day);
-      const dayOccs = occs.filter((o) => (o.isPoint ? o.startMs >= dayStart && o.startMs < dayEnd : o.startMs < dayEnd && o.endMs > dayStart));
+      const dayOccs = occs.filter((o) => occMatchesDay(o, day, dayStart, dayEnd));
 
       const cls = ['month-cell'];
       if (day.getMonth() !== month) cls.push('other-month');
@@ -831,9 +977,7 @@ class CalendarApp {
     // Selected-day agenda directly beneath month grid (Astraea mobile + desktop pattern)
     const selStart = new Date(this.state.selectedDate.getFullYear(), this.state.selectedDate.getMonth(), this.state.selectedDate.getDate());
     const selEnd = new Date(selStart.getFullYear(), selStart.getMonth(), selStart.getDate() + 1);
-    const selOccs = occs.filter((o) =>
-      o.isPoint ? o.startMs >= selStart.getTime() && o.startMs < selEnd.getTime() : o.startMs < selEnd.getTime() && o.endMs > selStart.getTime()
-    );
+    const selOccs = occs.filter((o) => occMatchesDay(o, selStart, selStart.getTime(), selEnd.getTime()));
 
     const dayAgenda = el(
       'section',
@@ -966,18 +1110,63 @@ class CalendarApp {
   }
 
   buildAgendaView() {
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(start.getTime() + 60 * 86_400_000);
-    const occs = this.getFilteredEvents()
-      .flatMap((ev) => expandOccurrences(ev, start.getTime(), end.getTime()))
-      .sort((a, b) => a.startMs - b.startMs);
+    const filtered = this.getFilteredEvents();
+    const scopeBar = el(
+      'div',
+      { style: { display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap' } },
+      el('button', {
+        type: 'button',
+        class: `chip ${this.state.agendaScope === 'upcoming' ? 'active' : ''}`,
+        onClick: () => { this.state.agendaScope = 'upcoming'; this.renderMainWorkspace(); },
+      }, 'Upcoming 60 Days'),
+      el('button', {
+        type: 'button',
+        class: `chip ${this.state.agendaScope === 'all' ? 'active' : ''}`,
+        onClick: () => { this.state.agendaScope = 'all'; this.renderMainWorkspace(); },
+      }, `All Events (${filtered.length})`)
+    );
+
+    let occs;
+    if (this.state.agendaScope === 'all') {
+      occs = filtered
+        .map((ev) => ({
+          event: ev,
+          startMs: Date.parse(ev.startTimeUtc),
+          endMs: Date.parse(ev.endTimeUtc),
+          isPoint: Date.parse(ev.endTimeUtc) - Date.parse(ev.startTimeUtc) <= 1,
+          isRecurringInstance: false,
+        }))
+        .sort((a, b) => a.startMs - b.startMs);
+    } else {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      const end = new Date(start.getTime() + 60 * 86_400_000);
+      occs = filtered
+        .flatMap((ev) => expandOccurrences(ev, start.getTime(), end.getTime()))
+        .sort((a, b) => a.startMs - b.startMs);
+    }
 
     if (occs.length === 0) {
       return el(
-        'section',
-        { class: 'surface-card', style: { padding: '28px', textAlign: 'center', color: 'var(--text-muted)' } },
-        'No upcoming events in the next 60 days. Click "+ New Event" to create one.'
+        'div',
+        null,
+        scopeBar,
+        el(
+          'section',
+          { class: 'surface-card', style: { padding: '28px', textAlign: 'center', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'center' } },
+          el('span', null, this.state.agendaScope === 'all'
+            ? 'No calendar events stored yet. Click "+ New Event" or verify your Nostr relays in Settings.'
+            : (filtered.length > 0
+              ? `No events in the next 60 days, but you have ${filtered.length} event(s) on other dates.`
+              : 'No upcoming events in the next 60 days. Click "+ New Event" to create one.')),
+          this.state.agendaScope === 'upcoming' && filtered.length > 0
+            ? el('button', {
+                type: 'button',
+                class: 'btn btn-tonal',
+                onClick: () => { this.state.agendaScope = 'all'; this.renderMainWorkspace(); },
+              }, `Show all ${filtered.length} event(s)`)
+            : null
+        )
       );
     }
 
@@ -990,13 +1179,18 @@ class CalendarApp {
 
     return el(
       'div',
-      { class: 'agenda-list' },
-      ...[...groups.entries()].map(([, list]) =>
-        el(
-          'section',
-          { class: 'agenda-day-group' },
-          el('div', { class: 'agenda-day-label' }, this.i18n.formatDate(list[0].startMs, { weekday: 'long', month: 'long', day: 'numeric' })),
-          ...list.map((o) => this.buildEventCard(o))
+      null,
+      scopeBar,
+      el(
+        'div',
+        { class: 'agenda-list' },
+        ...[...groups.entries()].map(([, list]) =>
+          el(
+            'section',
+            { class: 'agenda-day-group' },
+            el('div', { class: 'agenda-day-label' }, this.i18n.formatDate(list[0].startMs, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })),
+            ...list.map((o) => this.buildEventCard(o))
+          )
         )
       )
     );
@@ -1044,9 +1238,7 @@ class CalendarApp {
       );
     }
 
-    const osmHref = ev.place
-      ? sanitizeHref(`https://www.openstreetmap.org/?mlat=${ev.place.latitude}&mlon=${ev.place.longitude}#map=16/${ev.place.latitude}/${ev.place.longitude}`)
-      : null;
+    const placeAction = ev.place ? resolvePlaceAction(ev.place) : null;
 
     return el(
       'aside',
@@ -1073,8 +1265,17 @@ class CalendarApp {
             { class: 'detail-kv' },
             el('span', { class: 'detail-kv-label' }, 'Location'),
             el('span', null, ev.location),
-            osmHref
-              ? el('a', { href: osmHref, target: '_blank', rel: 'noopener noreferrer', style: { fontSize: '0.82rem', color: 'var(--accent-primary)' } }, 'Open in OpenStreetMap ↗')
+            placeAction
+              ? el(
+                  'div',
+                  { style: { display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '4px' } },
+                  placeAction.isAndroid
+                    ? el('a', { href: placeAction.roadstrIntentUrl, class: 'chip active', style: { textDecoration: 'none' } }, 'Navigate with Roadstr ↗')
+                    : el('a', { href: placeAction.osmUrl, target: '_blank', rel: 'noopener noreferrer', class: 'chip', style: { textDecoration: 'none' } }, 'Open in OpenStreetMap ↗'),
+                  placeAction.isAndroid
+                    ? el('a', { href: placeAction.osmUrl, target: '_blank', rel: 'noopener noreferrer', style: { fontSize: '0.8rem', color: 'var(--text-muted)', alignSelf: 'center' } }, 'OpenStreetMap')
+                    : el('a', { href: placeAction.geoUri, style: { fontSize: '0.8rem', color: 'var(--text-muted)', alignSelf: 'center' } }, 'Open geo: app')
+                )
               : null
           )
         : null,
@@ -1383,18 +1584,29 @@ class CalendarApp {
     });
   }
 
+  async saveProfileClientPref({ profileClientId, customProfileTemplate }) {
+    this.state.settings.profileClientId = profileClientId;
+    this.state.settings.customProfileTemplate = customProfileTemplate;
+    await this.sessionStore.setPreference('profileClientId', profileClientId);
+    await this.sessionStore.setPreference('customProfileTemplate', customProfileTemplate);
+    if (this.storage) await this.storage.setKv('settings', this.state.settings);
+  }
+
   openSignIn() {
     openSignerModal({
       appId: APP_ID,
       appName: APP_NAME,
       signerManager: this.signerManager,
+      profileClientId: this.state.settings.profileClientId,
+      customProfileTemplate: this.state.settings.customProfileTemplate,
+      onProfileClientChange: (pref) => this.saveProfileClientPref(pref),
       onToast: (m, o) => this.toast.show(m, o),
-      onConnected: async ({ signerType, pubkeyHex, nip46Session }) => {
+      onConnected: async ({ signerType, pubkeyHex, nip46Session, profileClientId, customProfileTemplate }) => {
+        if (profileClientId) await this.saveProfileClientPref({ profileClientId, customProfileTemplate });
         await this.sessionStore.setSession({ signerType, pubkeyHex, nip46Session });
         await this.openAccountWorkspace(pubkeyHex);
         this.refreshProfile(pubkeyHex);
-        this.syncNow(false).catch(() => {});
-        this.toast.show('Signed in via Nostr signer.', { tone: 'success' });
+        await this.discoverUserRelaysAndSync(pubkeyHex, true);
       },
     });
   }
@@ -1407,6 +1619,9 @@ class CalendarApp {
       profile: this.state.profile,
       storageLocked: this.storage.isLocked(),
       encryptionEnabled: this.storage.encryptionEnabled,
+      profileClientId: this.state.settings.profileClientId,
+      customProfileTemplate: this.state.settings.customProfileTemplate,
+      onProfileClientChange: (pref) => this.saveProfileClientPref(pref),
       onSignIn: () => this.openSignIn(),
       onSwitchAccount: () => this.openSignIn(),
       onLockWorkspace: () => {
@@ -1505,6 +1720,7 @@ class CalendarApp {
               style: { minHeight: '30px', padding: '2px 10px' },
               onClick: async () => {
                 this.state.settings.relays = this.state.settings.relays.filter((x) => x !== r);
+                this.state.settings.relaysCustomized = true;
                 this.relayPool.dropDeselectedRelays(this.getAllRelays());
                 await this.storage.setKv('settings', this.state.settings);
                 renderRelays();
@@ -1528,10 +1744,12 @@ class CalendarApp {
           return;
         }
         this.state.settings.relays = sanitizeRelayList([...this.state.settings.relays, norm], 16);
+        this.state.settings.relaysCustomized = true;
         await this.storage.setKv('settings', this.state.settings);
         addRelayInput.value = '';
         renderRelays();
         this.updateChromeState();
+        this.syncNow(true).catch(() => {});
       },
     }, 'Add');
 
@@ -1739,6 +1957,108 @@ class CalendarApp {
         { label: 'Keyboard shortcuts', shortcut: '?', action: () => this.openShortcutsHelp() },
         { label: 'Open Echoes Tasks', action: () => { window.location.href = this.config.origins.tasks; } },
         { label: 'Open Echoes Notes', action: () => { window.location.href = this.config.origins.notes; } },
+      ],
+    });
+  }
+
+  openSyncDiagnosticsModal() {
+    const s = this.signerManager.getState();
+    const sum = this.state.lastSyncSummary;
+    const relays = this.getAllRelays();
+    const relayRows = relays.map((url) => {
+      const st = sum?.perRelayStats?.[url];
+      const dotCls = st?.status === 'eose' ? 'ok' : st?.status === 'error' || st?.status === 'closed' ? 'err' : 'warn';
+      const detail = st
+        ? `${st.status.toUpperCase()} · ${st.eventCount} raw event(s)${st.reason ? ` (${st.reason})` : ''}`
+        : 'Not queried yet';
+      return el(
+        'div',
+        { class: 'surface-card', style: { padding: '8px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+        el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: '0' } }, el('span', { class: `status-dot ${dotCls}` }), el('code', { style: { fontSize: '0.78rem' } }, url)),
+        el('span', { style: { fontSize: '0.78rem', color: 'var(--text-secondary)' } }, detail)
+      );
+    });
+
+    const addRelayInput = el('input', { type: 'url', class: 'input', placeholder: 'Add Android Astraea relay (wss://…)' });
+    const addRelayBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-tonal',
+        onClick: async () => {
+          const norm = normalizeSecureRelayUrl(addRelayInput.value);
+          if (!norm) {
+            this.toast.show('Invalid relay URL (wss:// required for public hosts).', { tone: 'error' });
+            return;
+          }
+          this.state.settings.relays = sanitizeRelayList([...this.state.settings.relays, norm], 16);
+          this.state.settings.relaysCustomized = true;
+          await this.storage.setKv('settings', this.state.settings);
+          modal.close();
+          await this.syncNow(true);
+          this.openSyncDiagnosticsModal();
+        },
+      },
+      'Add & Sync'
+    );
+
+    const metrics = sum
+      ? el(
+          'div',
+          { class: 'surface-card', style: { padding: '12px', fontSize: '0.82rem', display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px 12px' } },
+          el('span', null, `Raw kind:30078 fetched: ${sum.raw30078Count ?? 0}`),
+          el('span', null, `Astraea d=epochs:* found: ${sum.epochsCount ?? 0}`),
+          el('span', null, `Formstr events decoded: ${sum.formstrCount ?? 0}`),
+          el('span', null, `NIP-52 events decoded: ${sum.nip52Count ?? 0}`),
+          el('span', null, `Active events merged: ${sum.activeCount ?? 0}`),
+          el('span', null, `Deleted tombstones: ${sum.tombstoneCount ?? 0}`),
+          el('span', null, `Already up to date: ${sum.unchangedCount ?? 0}`),
+          el('span', null, `Signature/auth errors: ${sum.authErrors ?? 0}`),
+          el('span', null, `NIP-44 decrypt errors: ${sum.decryptErrors ?? 0}`),
+          el('span', null, `JSON parse errors: ${sum.parseErrors ?? 0}`),
+          el('span', null, `d-tag mismatches: ${sum.dTagMismatches ?? 0}`),
+          sum.truncated || sum.incompleteRelays?.length
+            ? el(
+                'span',
+                { style: { gridColumn: '1 / -1', color: 'var(--semantic-warning)' } },
+                `Partial history: ${sum.truncated ? 'local safety limit reached' : `${sum.incompleteRelays.length} relay(s) stopped before the end`}`
+              )
+            : null,
+          sum.lastErrorCode
+            ? el('span', { style: { gridColumn: '1 / -1', color: 'var(--semantic-warning)' } }, `Last error: ${sum.lastErrorCode}`)
+            : null
+        )
+      : el('div', { style: { fontSize: '0.85rem', color: 'var(--text-muted)' } }, 'No sync cycle has completed yet. Click "Re-sync Now" below.');
+
+    const body = el(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+      el(
+        'div',
+        { style: { fontSize: '0.82rem', color: 'var(--text-secondary)' } },
+        `Signer: ${s.isConnected ? `${s.signerType?.toUpperCase()} (${truncatePubkey(npubEncode(s.pubkeyHex), 12, 6)})` : 'Not connected'} · Local stored events: ${this.state.events.length}`
+      ),
+      metrics,
+      el('strong', { style: { fontSize: '0.88rem' } }, `Relays Queried (${relays.length})`),
+      el('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '220px', overflowY: 'auto' } }, ...relayRows),
+      el('div', { style: { display: 'flex', gap: '8px' } }, addRelayInput, addRelayBtn)
+    );
+
+    const modal = showModal({
+      title: 'Calendar Sync Diagnostics',
+      body,
+      wide: true,
+      footer: [
+        el('button', {
+          type: 'button',
+          class: 'btn btn-primary',
+          onClick: async () => {
+            modal.close();
+            await this.syncNow(true);
+            this.openSyncDiagnosticsModal();
+          },
+        }, 'Re-sync Now'),
+        el('button', { type: 'button', class: 'btn btn-ghost', onClick: () => modal.close() }, 'Close'),
       ],
     });
   }

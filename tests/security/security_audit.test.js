@@ -31,8 +31,11 @@ test('Security: forged signatures, mismatched IDs, oversized payloads, and futur
   assert.equal(hasAcceptableEventShape({ ...valid, content: 'a'.repeat(200_001) }), false);
 
   // Excessive tags rejected pre-crypto
-  const hugeTags = Array.from({ length: 65 }, (_, i) => ['t', String(i)]);
-  assert.equal(hasAcceptableEventShape({ ...valid, tags: hugeTags }), false);
+  const makeTags = (length, value = '1') => Array.from({ length }, () => ['t', value]);
+  assert.equal(hasAcceptableEventShape({ ...valid, tags: makeTags(256) }), true);
+  assert.equal(hasAcceptableEventShape({ ...valid, tags: makeTags(257) }), false);
+  // The aggregate size is bounded even when count and per-value limits are respected
+  assert.equal(hasAcceptableEventShape({ ...valid, tags: makeTags(100, 'a'.repeat(1000)) }), false);
 
   // Future clock skew > 10m rejected
   const futureEv = await signWithIdentity(id, {

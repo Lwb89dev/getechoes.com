@@ -4,32 +4,39 @@
    ========================================================================== */
 
 :root {
-  /* Core Dark Desk Palette (Upstream Default) */
-  --bg-primary: #160C28;
-  --bg-secondary: #2A1244;
-  --surface-paper: #241438;
-  --surface-elevated: #321C4C;
-  --surface-pressed: #1C1030;
-  --text-primary: #F8F2FF;
-  --text-secondary: #E4D8FF;
-  --text-muted: #D2C4F2;
-  --accent-primary: #C4A6FF;
-  --accent-secondary: #FF8AA8;
-  --on-accent: #2A1160;
-  --accent-container: #3A2270;
-  --on-accent-container: #F3E9FF;
-  --secondary-container: #4A2040;
-  --on-secondary-container: #FFE4EE;
-  --semantic-success: #8EE8B0;
-  --semantic-warning: #FFC56A;
-  --semantic-error: #FF8A9E;
-  --border-subtle: rgba(255, 255, 255, 0.22);
-  --border-strong: rgba(255, 255, 255, 0.34);
-  --glass-fill: rgba(36, 20, 56, 0.80);
-  --glass-border: rgba(255, 255, 255, 0.26);
-  --shadow-soft: 0 12px 32px rgba(0, 0, 0, 0.38);
-  --aurora-bg: linear-gradient(135deg, #2A0E44 0%, #4A1868 35%, #6A2458 70%, #1A1860 100%);
+  /* Core Dark Desk Palette — Rich Vibrant Echoes Suite */
+  --bg-primary: #140924;
+  --bg-secondary: #2B1049;
+  --surface-paper: rgba(38, 20, 62, 0.86);
+  --surface-elevated: rgba(56, 30, 88, 0.92);
+  --surface-pressed: rgba(24, 12, 42, 0.86);
+  --text-primary: #FAF5FF;
+  --text-secondary: #E7DBFF;
+  --text-muted: #CAB6F0;
+  --accent-primary: #A67BFF;
+  --accent-primary-vivid: linear-gradient(135deg, #B588FF 0%, #7C4DFF 55%, #FF5C8D 100%);
+  --accent-secondary: #FF6392;
+  --on-accent: #1B093D;
+  --accent-container: rgba(124, 77, 255, 0.28);
+  --on-accent-container: #F5EEFF;
+  --secondary-container: rgba(255, 99, 146, 0.24);
+  --on-secondary-container: #FFE6F0;
+  --semantic-success: #6EF2A5;
+  --semantic-warning: #FFCA5F;
+  --semantic-error: #FF7597;
+  --border-subtle: rgba(212, 176, 255, 0.24);
+  --border-strong: rgba(212, 176, 255, 0.44);
+  --glass-fill: rgba(34, 17, 56, 0.80);
+  --glass-border: rgba(230, 206, 255, 0.28);
+  --shadow-soft: 0 14px 36px rgba(6, 2, 18, 0.46);
+  --aurora-bg: radial-gradient(circle at 14% 18%, rgba(124, 77, 255, 0.36) 0%, transparent 45%),
+               radial-gradient(circle at 86% 20%, rgba(255, 79, 120, 0.30) 0%, transparent 46%),
+               radial-gradient(circle at 52% 88%, rgba(0, 168, 150, 0.22) 0%, transparent 48%),
+               linear-gradient(135deg, #1E0A38 0%, #3A145E 42%, #521B54 74%, #15144D 100%);
   --icon-parchment: #FCF8F0;
+
+  /* Spring physics curve for tactile pill switches */
+  --motion-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 
   /* Typography */
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -210,10 +217,17 @@ button, .btn {
 }
 .btn:disabled { opacity: 0.52; cursor: not-allowed; }
 .btn-primary {
-  background: var(--app-accent, var(--accent-primary));
-  color: var(--app-on-accent, var(--on-accent));
+  background: var(--app-accent, var(--accent-primary-vivid, var(--accent-primary)));
+  color: var(--app-on-accent, #FFFFFF);
+  box-shadow: 0 6px 18px rgba(124, 77, 255, 0.32);
 }
-.btn-primary:hover:not(:disabled) { filter: brightness(1.07); }
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+.btn-primary:active:not(:disabled) {
+  transform: scale(0.97);
+}
 .btn-tonal {
   background: var(--accent-container);
   color: var(--on-accent-container);
@@ -320,9 +334,9 @@ button, .btn {
   position: sticky;
   top: 0;
   z-index: 40;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 0 16px;
   padding-top: env(safe-area-inset-top, 0px);
@@ -332,11 +346,27 @@ button, .btn {
   border-top: 0;
 }
 
-.topbar-left, .topbar-right {
+.topbar-left {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
+  justify-self: start;
+}
+
+.topbar-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  justify-self: center;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  justify-self: end;
 }
 
 .brand-lockup {
@@ -359,29 +389,63 @@ button, .btn {
   flex-shrink: 0;
 }
 
-.app-switcher {
+/* Springy Sliding Pill Switcher (shared by App Switcher & Calendar View Tabs) */
+.spring-pill-group {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px;
+  gap: 2px;
+  padding: 4px;
   border-radius: var(--radius-pill);
   background: var(--surface-pressed);
   border: 1px solid var(--border-subtle);
+  isolation: isolate;
+}
+
+.spring-pill-indicator {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  height: calc(100% - 8px);
+  border-radius: var(--radius-pill);
+  background: var(--pill-active-bg, var(--accent-container));
+  box-shadow: 0 4px 14px rgba(124, 77, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, 0, 0);
+  transition: transform 390ms var(--motion-spring, cubic-bezier(0.34, 1.56, 0.64, 1)),
+              width 390ms var(--motion-spring, cubic-bezier(0.34, 1.56, 0.64, 1)),
+              opacity 180ms ease;
+  will-change: transform, width;
+}
+
+.app-switcher {
+  --pill-active-bg: linear-gradient(135deg, rgba(166, 123, 255, 0.45) 0%, rgba(124, 77, 255, 0.65) 100%);
 }
 
 .app-switcher a {
-  padding: 6px 12px;
+  position: relative;
+  z-index: 1;
+  padding: 6px 14px;
   border-radius: var(--radius-pill);
-  font-size: 0.84rem;
+  font-size: 0.85rem;
   font-weight: 600;
   color: var(--text-secondary);
   text-decoration: none;
   white-space: nowrap;
+  transition: color 200ms ease, transform 200ms var(--motion-spring, ease);
 }
 .app-switcher a:hover { color: var(--text-primary); }
+.app-switcher a:active { transform: scale(0.95); }
 .app-switcher a.current {
-  background: var(--accent-container);
-  color: var(--on-accent-container);
+  color: #FFFFFF;
+}
+:root[data-theme="light"] .app-switcher {
+  --pill-active-bg: linear-gradient(135deg, #7C4DFF 0%, #6A35F0 100%);
+}
+:root[data-theme="light"] .app-switcher a.current {
+  color: #FFFFFF;
 }
 
 .app-sidebar {
@@ -419,15 +483,156 @@ button, .btn {
 .sync-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 4px 12px;
+  gap: 7px;
+  min-height: 36px;
+  padding: 4px 13px 4px 9px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
   background: var(--surface-paper);
   font-size: 0.82rem;
   font-weight: 600;
   white-space: nowrap;
+  transition: border-color 260ms ease, box-shadow 260ms ease, background 260ms ease, transform 200ms var(--motion-spring, ease);
+}
+.sync-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-elevated);
+}
+.sync-pill:active {
+  transform: scale(0.96);
+}
+.sync-pill.is-syncing,
+.sync-morph-btn.is-syncing {
+  border-color: rgba(166, 123, 255, 0.72);
+  box-shadow: 0 0 0 2px rgba(166, 123, 255, 0.22), 0 0 18px rgba(255, 92, 141, 0.28);
+}
+.sync-pill.is-sync-done,
+.sync-morph-btn.is-sync-done {
+  border-color: var(--semantic-success);
+  box-shadow: 0 0 0 2px rgba(110, 242, 165, 0.26);
+}
+.sync-pill.is-sync-err,
+.sync-morph-btn.is-sync-err {
+  border-color: var(--semantic-error);
+}
+
+/* Dynamic colorful morphing SVG sync emblem */
+.sync-morph-svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.sync-morph-ring {
+  transform-origin: 12px 12px;
+  transition: transform 420ms var(--motion-spring, cubic-bezier(0.34, 1.56, 0.64, 1));
+}
+
+.sync-morph-arc {
+  fill: none;
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  transition: stroke-dasharray 380ms var(--motion-spring, cubic-bezier(0.34, 1.56, 0.64, 1)),
+              stroke-dashoffset 380ms var(--motion-spring, cubic-bezier(0.34, 1.56, 0.64, 1)),
+              opacity 240ms ease;
+}
+
+.sync-morph-arc-a {
+  stroke-dasharray: 18 32;
+  stroke-dashoffset: 0;
+}
+
+.sync-morph-arc-b {
+  stroke-dasharray: 18 32;
+  stroke-dashoffset: -25;
+}
+
+.sync-morph-halo {
+  fill: none;
+  stroke-width: 1.5;
+  opacity: 0;
+  transform-origin: 12px 12px;
+  transform: scale(0.55);
+  transition: opacity 280ms ease, transform 420ms var(--motion-spring, ease);
+}
+
+.sync-morph-core {
+  transform-origin: 12px 12px;
+  transition: transform 380ms var(--motion-spring, cubic-bezier(0.34, 1.56, 0.64, 1)),
+              fill 280ms ease;
+}
+
+.sync-morph-btn:hover .sync-morph-ring,
+.sync-pill:hover .sync-morph-ring {
+  transform: rotate(28deg) scale(1.06);
+}
+
+/* Morph into flowing luminous orbital ring while syncing */
+.is-syncing .sync-morph-ring {
+  animation: echoes-sync-orbit 1.05s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.is-syncing .sync-morph-arc-a {
+  stroke-dasharray: 28 22;
+  stroke-dashoffset: -4;
+}
+
+.is-syncing .sync-morph-arc-b {
+  stroke-dasharray: 12 38;
+  stroke-dashoffset: -30;
+}
+
+.is-syncing .sync-morph-halo {
+  opacity: 0.9;
+  animation: echoes-sync-halo-spin 1.6s linear infinite reverse;
+}
+
+.is-syncing .sync-morph-core {
+  animation: echoes-sync-core-pulse 0.9s ease-in-out infinite alternate;
+}
+
+/* Spring morph back to resting dual-arc with emerald confirmation ripple */
+.is-sync-done .sync-morph-ring {
+  animation: echoes-sync-settle 520ms var(--motion-spring, cubic-bezier(0.34, 1.56, 0.64, 1)) 1;
+}
+
+.is-sync-done .sync-morph-halo {
+  animation: echoes-sync-ripple 620ms ease-out 1;
+}
+
+.is-sync-done .sync-morph-core {
+  fill: var(--semantic-success);
+  transform: scale(1.35);
+}
+
+@keyframes echoes-sync-orbit {
+  0%   { transform: rotate(0deg) scale(1.04); }
+  50%  { transform: rotate(195deg) scale(0.94); }
+  100% { transform: rotate(360deg) scale(1.04); }
+}
+
+@keyframes echoes-sync-halo-spin {
+  0%   { transform: rotate(0deg) scale(0.96); opacity: 0.65; }
+  50%  { transform: rotate(180deg) scale(1.12); opacity: 1; }
+  100% { transform: rotate(360deg) scale(0.96); opacity: 0.65; }
+}
+
+@keyframes echoes-sync-core-pulse {
+  0%   { transform: scale(0.85); opacity: 0.75; }
+  100% { transform: scale(1.45); opacity: 1; }
+}
+
+@keyframes echoes-sync-settle {
+  0%   { transform: rotate(-40deg) scale(0.88); }
+  65%  { transform: rotate(10deg) scale(1.12); }
+  100% { transform: rotate(0deg) scale(1); }
+}
+
+@keyframes echoes-sync-ripple {
+  0%   { transform: scale(0.65); opacity: 0.95; }
+  100% { transform: scale(1.45); opacity: 0; }
 }
 
 .account-btn {
@@ -566,7 +771,11 @@ button, .btn {
 /* Medium Breakpoint (Tablet: 600–1023px) */
 @media (max-width: 1023px) {
   :root { --sidebar-width: 220px; }
-  .app-switcher { display: none; }
+  .app-topbar {
+    display: flex;
+    justify-content: space-between;
+  }
+  .topbar-center, .app-switcher { display: none; }
 }
 
 /* Compact Breakpoint (Mobile: < 600px) */

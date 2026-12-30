@@ -20,11 +20,16 @@ export const PLACE_SCHEMA_ID = 'lwb.place/1';
 export const DEFAULT_CALENDAR_RELAYS = Object.freeze([
   'wss://nos.lol',
   'wss://relay.damus.io',
+  'wss://offchain.pub',
+  'wss://relay.formstr.app',
+  'wss://relay.primal.net',
+  'wss://nostr.mom',
 ]);
 
 export const SUGGESTED_CALENDAR_RELAYS = Object.freeze([
   'wss://nos.lol',
   'wss://relay.damus.io',
+  'wss://offchain.pub',
   'wss://relay.formstr.app',
   'wss://relay.primal.net',
   'wss://relay.nostr.band',
@@ -37,10 +42,20 @@ export function eventDTag(id) {
 }
 
 export function parseTimestampMs(raw, fallbackMs = Date.now()) {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    // Handle Unix seconds defensively alongside epoch milliseconds
+    return Math.abs(raw) > 1e11 ? Math.trunc(raw) : Math.trunc(raw * 1000);
+  }
   if (typeof raw === 'string' && raw.trim()) {
-    const ms = Date.parse(raw);
+    const trimmed = raw.trim();
+    // Normalize Dart 6-digit microsecond ISO timestamps (e.g. .123456Z -> .123Z)
+    const normalized = trimmed.replace(/\.(\d{3})\d+(Z|[+-]\d\d:?\d\d)?$/, '.$1$2');
+    const ms = Date.parse(normalized);
     if (Number.isFinite(ms)) return ms;
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) {
+      return Math.abs(num) > 1e11 ? Math.trunc(num) : Math.trunc(num * 1000);
+    }
   }
   return fallbackMs;
 }
