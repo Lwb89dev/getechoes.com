@@ -29,8 +29,8 @@ jobs:
 
       - name: Build independent production apps + checksums + SBOM
         env:
-          ECHOES_ENV: staging
-          ECHOES_ROOT_DOMAIN: echoes.lwb.one
+          ECHOES_ENV: production
+          ECHOES_ROOT_DOMAIN: getechoes.com
         run: node scripts/build-all
 
       - name: Verify release SHA-256 checksums

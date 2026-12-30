@@ -12,9 +12,9 @@ on:
           - staging
           - production
       root_domain:
-        description: "Root domain (e.g. echoes.lwb.one)"
+        description: "Root domain (e.g. getechoes.com or echoes.lwb.one)"
         required: true
-        default: "echoes.lwb.one"
+        default: "getechoes.com"
         type: string
 
 permissions:

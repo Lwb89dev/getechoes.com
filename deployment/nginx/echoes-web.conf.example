@@ -1,7 +1,7 @@
 # Echoes Web — Nginx Virtual Host Configuration Example
 # Place in /etc/nginx/sites-available/echoes-web.conf and symlink to sites-enabled/
 # ONLY after reviewing existing virtual hosts and obtaining approval.
-# Replace __ECHOES_ROOT_DOMAIN__ (e.g. echoes.lwb.one or echoes.<tld>) and TLS paths.
+# Replace __ECHOES_ROOT_DOMAIN__ (e.g. getechoes.com for production or echoes.lwb.one for staging) and TLS paths.
 
 map $uri $echoes_cache_control {
     default                      "public, max-age=3600";
